@@ -100,6 +100,17 @@ enum Node<T> {
 }
 
 impl<T: Copy + Eq> Node<T> {
+    fn leaves(&self, out: &mut Vec<T>) {
+        match self {
+            Self::Empty => {}
+            Self::Leaf(id) => out.push(*id),
+            Self::Split(_, _, first, second, _) => {
+                first.leaves(out);
+                second.leaves(out);
+            }
+        }
+    }
+
     fn contains(&self, id: &T) -> bool {
         match self {
             Self::Empty => false,
@@ -168,6 +179,11 @@ pub struct Layout<T> {
     root: Option<Node<T>>,
 }
 
+pub struct TileSlot<T> {
+    rect: Rect,
+    split: Option<(Axis, u32, bool, Vec<T>)>,
+}
+
 impl<T> Default for Layout<T> {
     fn default() -> Self {
         Self { root: None }
@@ -180,10 +196,67 @@ impl<T: Copy + Eq> Layout<T> {
     }
 
     pub fn ids(&self) -> Vec<T> {
-        self.rects(Rect::default(), 0)
+        let mut ids = Vec::new();
+        if let Some(root) = &self.root {
+            root.leaves(&mut ids);
+        }
+        ids
+    }
+
+    pub fn slot(&self, id: T, area: Rect, gap: i32) -> Option<TileSlot<T>> {
+        let rect = self
+            .rects(area, gap)
             .into_iter()
-            .map(|(id, _)| id)
-            .collect()
+            .find(|(tile, _)| *tile == id)?
+            .1;
+        let mut node = self.root.as_ref()?;
+        let mut split = None;
+        while let Node::Split(axis, share, first, second, _) = node {
+            let in_first = first.contains(&id);
+            let (child, sibling) = if in_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let mut siblings = Vec::new();
+            sibling.leaves(&mut siblings);
+            split = Some((*axis, *share, in_first, siblings));
+            node = child;
+        }
+        Some(TileSlot { rect, split })
+    }
+
+    pub fn restore_slot(&mut self, id: T, slot: TileSlot<T>, area: Rect, gap: i32) {
+        if self.contains(id) {
+            return;
+        }
+        let (x, y) = slot.rect.center();
+        let point = ((x / 2) as i32, (y / 2) as i32);
+        if let Some(root) = &mut self.root {
+            if root.fill_vacancy(id, area, gap, Some(point)) {
+                return;
+            }
+            if let Some((axis, share, in_first, mut siblings)) = slot.split {
+                siblings.retain(|sibling| root.contains(sibling));
+                if !siblings.is_empty() {
+                    let branch = containing_branch(root, &siblings);
+                    let mut leaves = Vec::new();
+                    branch.leaves(&mut leaves);
+                    if leaves.len() == siblings.len() {
+                        let sibling = Box::new(std::mem::replace(branch, Node::Empty));
+                        let restored = Box::new(Node::Leaf(id));
+                        let (first, second) = if in_first {
+                            (restored, sibling)
+                        } else {
+                            (sibling, restored)
+                        };
+                        *branch = Node::Split(axis, share, first, second, false);
+                        return;
+                    }
+                }
+            }
+        }
+        *self = self.preview_drop(id, point.0, point.1, area, gap).0;
     }
 
     pub fn rects(&self, area: Rect, gap: i32) -> Vec<(T, Rect)> {
@@ -446,6 +519,26 @@ impl<T: Copy + Eq> Layout<T> {
     }
 }
 
+fn containing_branch<'a, T: Copy + Eq>(node: &'a mut Node<T>, ids: &[T]) -> &'a mut Node<T> {
+    let side = match &*node {
+        Node::Split(_, _, first, second, _) => {
+            if ids.iter().all(|id| first.contains(id)) {
+                Some(true)
+            } else if ids.iter().all(|id| second.contains(id)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match (side, node) {
+        (Some(true), Node::Split(_, _, first, _, _)) => containing_branch(first, ids),
+        (Some(false), Node::Split(_, _, _, second, _)) => containing_branch(second, ids),
+        (_, node) => node,
+    }
+}
+
 fn resize_split<T: Copy + Eq>(
     node: &mut Node<T>,
     id: T,
@@ -505,6 +598,34 @@ fn resize_split<T: Copy + Eq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_tile_recovers_its_split_and_share() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, AREA, 10);
+        assert!(layout.insert_at(2, 1, Direction::Left));
+        assert!(layout.insert_at(3, 1, Direction::Down));
+        layout.resize_edge(2, AREA, 10, Direction::Right, AREA.x + 360);
+        let original = layout.clone();
+        let slot = layout.slot(2, AREA, 10).unwrap();
+        assert!(layout.remove(2));
+        assert_eq!(layout.rects(AREA, 10)[0].1.width, AREA.width);
+        layout.restore_slot(2, slot, AREA, 10);
+        assert_eq!(layout, original);
+    }
+
+    #[test]
+    fn restoring_without_the_old_sibling_uses_the_previous_side() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, AREA, 10);
+        assert!(layout.insert_at(2, 1, Direction::Left));
+        let slot = layout.slot(2, AREA, 10).unwrap();
+        assert!(layout.remove(2));
+        assert!(layout.remove(1));
+        layout.insert(3, None, AREA, 10);
+        layout.restore_slot(2, slot, AREA, 10);
+        assert_eq!(layout.ids(), vec![2, 3]);
+    }
 
     #[test]
     fn edge_drop_keeps_an_open_half_and_reuses_it() {

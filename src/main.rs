@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod animation;
 #[cfg(windows)]
@@ -20,6 +22,9 @@ mod tray;
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
         match run() {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -116,14 +121,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let path = path.map(std::path::absolute).transpose()?;
-    let config = if let Some(path) = &path {
-        config::Config::load(path)?
+    let mut watch = if let Some(path) = &path {
+        Some(config::ConfigWatch::new(path))
     } else if let Some(home) = std::env::home_dir() {
-        config::Config::load_or_create_default(&home.join(".config").join("hyprwin"))?
+        let folder = home.join(".config").join("hyprwin");
+        config::Config::ensure_default(&folder)?;
+        Some(config::ConfigWatch::new(&folder))
     } else {
-        config::Config::default()
+        None
+    };
+    let config = match &mut watch {
+        Some(watch) => watch.load()?,
+        None => config::Config::default(),
     };
 
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
-    manager::run(config, allowlist, http_port, path)
+    manager::run(config, allowlist, http_port, path, watch)
 }

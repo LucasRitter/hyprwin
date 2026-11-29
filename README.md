@@ -13,7 +13,7 @@ cargo build --release --locked
 .\target\release\hyprwin.exe
 ```
 
-Use `Win+Ctrl+Q` or press `Ctrl+C` in the HyprWin console to quit and restore managed windows. Leave the console open while HyprWin runs.
+Open `hyprwin.exe` from File Explorer to start it in the system tray. Use the tray's Exit command or `Win+Ctrl+Q` to quit and restore managed windows. If you launch HyprWin from a console, you can also press `Ctrl+C` there.
 
 HyprWin uses each monitor's Windows work area and leaves room for the taskbar. Its numbered workspaces operate within the current Windows desktop. Dialogs, fixed-size windows, and elevated apps stay under Windows control.
 
@@ -44,6 +44,8 @@ Start on Login saves the current executable and any explicit `--config` path. It
 | `Win+Ctrl+Q` | Quit |
 
 Drag a managed window by its title bar or hold `Win` and drag with the left mouse button. The surrounding tiles move to preview the new slot. Release the mouse button to place the window. To retile a floating window, drag it to the edge of an existing tile.
+
+When you minimize a tiled window, the other tiles expand into its space. Restore the window to recover its former split or take a tile near its former position.
 
 To snap a window to half the usable work area, drop it within 16 pixels of a monitor's left, right, top, or bottom edge. The other tiles move into the opposite half. If that half is empty, the next tiled window fills it. At a corner, the nearest edge wins. Left or right wins a tie.
 
@@ -102,6 +104,8 @@ HyprWin loads `init.lua` from `~/.config/hyprwin` (`%USERPROFILE%\.config\hyprwi
 Use Lua 5.4 `require` in the entry file or in a module. HyprWin resolves `require("bar")` to `bar.lua` or `bar/init.lua` in the config folder. Dots separate folders, so `require("layout.bsp")` loads `layout/bsp.lua` or `layout/bsp/init.lua`. Return the values that other files need. The example loads `bar.lua` and `bsp.lua` from `init.lua`, and `bsp.lua` imports `constants.lua`.
 
 Return one Lua table. Omit a setting to use its default. `layout = "bsp"` selects the initial layout. Set `animation_duration_ms = 0` for immediate moves. Use `float_rules` to list executable names that should start floating. If you supply `bindings`, provide the complete set of shortcuts you want.
+
+HyprWin reloads the entry file and its Lua modules when they change. If a reload fails, HyprWin keeps the last valid settings and shows the error in tray diagnostics. Updated float rules apply when HyprWin starts managing a window.
 
 Set `easing` to `"linear"`, `"ease_in_out_cubic"`, or `"ease_out_cubic"` (the default). For a custom cubic Bézier curve, supply four numbers in `{ x1, y1, x2, y2 }` order. Each number must be between 0 and 1.
 

@@ -1,8 +1,8 @@
 use crate::animation::{self, FrameClock};
-use crate::config::{Action, Config, Edge};
+use crate::config::{Action, Config, ConfigWatch, Edge};
 use crate::input::{self, Borderless, Event, Input};
 use crate::ipc;
-use crate::layout::{Direction, Layout, Rect, WindowId};
+use crate::layout::{Direction, Layout, Rect, TileSlot, WindowId};
 use crate::platform;
 use crate::tray::{Tray, TrayAction};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -164,6 +164,7 @@ struct Managed {
     workspace: u8,
     floating: bool,
     minimized: bool,
+    restore_slot: Option<TileSlot<WindowId>>,
     hidden_by_us: bool,
     hidden_since: Option<Instant>,
     exe: String,
@@ -329,6 +330,7 @@ impl Manager {
                 let window = self.windows.get_mut(&id).unwrap();
                 window.monitor = destination;
                 window.workspace = self.monitors[&destination].active;
+                window.restore_slot = None;
                 if window.floating
                     && window.fullscreen.is_none()
                     && let Some(rect) = platform::rect(id)
@@ -389,6 +391,7 @@ impl Manager {
                     workspace,
                     floating: self.config.floats(&window.exe),
                     minimized: false,
+                    restore_slot: None,
                     hidden_by_us: false,
                     hidden_since: None,
                     exe: window.exe.clone(),
@@ -445,6 +448,17 @@ impl Manager {
         }
         for (id, minimized) in minimized {
             if minimized {
+                let window = &self.windows[&id];
+                let monitor = window.monitor;
+                let slot = self.monitors[&monitor]
+                    .workspaces
+                    .get(&window.workspace)
+                    .and_then(|workspace| {
+                        workspace
+                            .layout
+                            .slot(id, self.area(monitor), self.config.inner_gap)
+                    });
+                self.windows.get_mut(&id).unwrap().restore_slot = slot;
                 self.remove_tile(id);
                 if self.drag.as_ref().is_some_and(|drag| drag.id == id) {
                     self.drag = None;
@@ -453,9 +467,22 @@ impl Manager {
                     self.resize = None;
                 }
             }
-            self.windows.get_mut(&id).unwrap().minimized = minimized;
+            let window = self.windows.get_mut(&id).unwrap();
+            window.minimized = minimized;
             if !minimized {
-                self.insert_tile(id);
+                if let Some(slot) = window.restore_slot.take().filter(|_| !window.floating) {
+                    let monitor = window.monitor;
+                    let workspace = window.workspace;
+                    let area = self.area(monitor);
+                    self.monitors
+                        .get_mut(&monitor)
+                        .unwrap()
+                        .workspace(workspace)
+                        .layout
+                        .restore_slot(id, slot, area, self.config.inner_gap);
+                } else {
+                    self.insert_tile(id);
+                }
             }
         }
         if changed {
@@ -1168,6 +1195,7 @@ pub fn run(
     allowlist: Vec<u32>,
     http_port: Option<u16>,
     config_path: Option<std::path::PathBuf>,
+    mut config_watch: Option<ConfigWatch>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Input::new(&config.bindings)?;
     let mut manager = Manager::new(config, allowlist);
@@ -1187,6 +1215,8 @@ pub fn run(
     let mut last_diagnostics = Instant::now();
     let mut diagnostics_due = true;
     let mut next_poll = Instant::now();
+    let mut next_config_check = next_poll + Duration::from_millis(500);
+    let mut config_error = None;
     loop {
         let now = Instant::now();
         if now >= next_poll {
@@ -1263,13 +1293,51 @@ pub fn run(
                     last_sync = Instant::now();
                 }
             }
+            if now >= next_config_check && manager.drag.is_none() && manager.resize.is_none() {
+                next_config_check = now + Duration::from_millis(500);
+                if let Some(watch) = config_watch.as_mut().filter(|watch| watch.changed()) {
+                    diagnostics_due = true;
+                    match watch.load().and_then(|config| {
+                        if config.bindings != manager.config.bindings {
+                            input.set_bindings(&config.bindings)?;
+                        }
+                        Ok(config)
+                    }) {
+                        Ok(config) => {
+                            if config.animation_duration.is_zero()
+                                || manager.config.animation_duration.is_zero()
+                            {
+                                manager.animations = !config.animation_duration.is_zero();
+                            }
+                            manager.config = config;
+                            manager.motions.clear();
+                            if manager.tiling {
+                                manager.sync();
+                                last_sync = now;
+                            }
+                            if let Some(tray) = &tray {
+                                tray.set_toggles(manager.tiling, manager.animations);
+                            }
+                            config_error = None;
+                        }
+                        Err(error) => {
+                            eprintln!("Could not reload config: {error}");
+                            config_error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
             input.set_draggable(manager.draggable());
             ipc.publish(manager.ipc_status());
             if let Some(tray) = &tray
                 && tray.diagnostics_visible()
                 && (diagnostics_due || last_diagnostics.elapsed() >= Duration::from_millis(500))
             {
-                tray.set_diagnostics(&manager.diagnostics());
+                let mut diagnostics = manager.diagnostics();
+                if let Some(error) = &config_error {
+                    diagnostics.insert_str(0, &format!("Could not reload config: {error}\r\n\r\n"));
+                }
+                tray.set_diagnostics(&diagnostics);
                 last_diagnostics = Instant::now();
                 diagnostics_due = false;
             }

@@ -10,9 +10,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN,
-    VK_SHIFT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::BOOL;
@@ -44,6 +44,7 @@ struct DragInput {
     native_down: Option<(NativeGesture, Event)>,
     native_gesture: Option<NativeGesture>,
     modifier_drag: Option<WindowId>,
+    drag_win_keys: HashSet<u32>,
     events: Vec<Event>,
     fallback_keys: HashMap<(u32, u32), Action>,
     pressed_keys: HashSet<u32>,
@@ -51,11 +52,11 @@ struct DragInput {
 
 struct NativeGesture {
     id: WindowId,
-    release: Option<(i32, i32)>,
+    release: Option<((i32, i32), u32)>,
 }
 
 impl DragInput {
-    fn native_move(&mut self, event: u32, id: WindowId) {
+    fn native_move(&mut self, event: u32, id: WindowId, time: u32) {
         match event {
             EVENT_SYSTEM_MOVESIZESTART
                 if self
@@ -64,6 +65,12 @@ impl DragInput {
                     .is_some_and(|(gesture, _)| gesture.id == id) =>
             {
                 let (gesture, start) = self.native_down.take().unwrap();
+                if gesture
+                    .release
+                    .is_some_and(|(_, released)| time.wrapping_sub(released) as i32 > 0)
+                {
+                    return;
+                }
                 self.native_gesture = Some(gesture);
                 self.events.push(start);
             }
@@ -76,14 +83,14 @@ impl DragInput {
                 let gesture = self.native_gesture.take().unwrap();
                 self.events.push(Event::DragEnd {
                     id,
-                    cursor: gesture.release.unwrap_or_else(cursor),
+                    cursor: gesture.release.map_or_else(cursor, |(point, _)| point),
                 });
             }
             _ => {}
         }
     }
 
-    fn release(&mut self, cursor: (i32, i32)) -> bool {
+    fn release(&mut self, cursor: (i32, i32), time: u32) -> bool {
         if let Some(id) = self.modifier_drag.take() {
             self.events.push(Event::DragEnd { id, cursor });
             return true;
@@ -95,7 +102,7 @@ impl DragInput {
             .map(|(gesture, _)| gesture)
             .or(self.native_gesture.as_mut())
         {
-            gesture.release = Some(cursor);
+            gesture.release = Some((cursor, time));
         }
         false
     }
@@ -108,7 +115,7 @@ thread_local! {
 static QUIT: AtomicBool = AtomicBool::new(false);
 
 pub struct Input {
-    hotkeys: HashMap<i32, Action>,
+    hotkeys: HashMap<i32, Binding>,
     move_hook: HWINEVENTHOOK,
     mouse_hook: Option<HHOOK>,
     keyboard_hook: Option<HHOOK>,
@@ -147,37 +154,69 @@ impl Input {
             if input.move_hook.is_invalid() {
                 return Err(windows::core::Error::from_thread().into());
             }
-            for (index, binding) in bindings.iter().enumerate() {
-                let id = i32::try_from(index + 1)?;
-                match RegisterHotKey(
-                    None,
-                    id,
-                    HOT_KEY_MODIFIERS(binding.modifiers) | MOD_NOREPEAT,
-                    binding.key,
-                ) {
+            input.keyboard_hook = Some(SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(keyboard),
+                Some(module.into()),
+                0,
+            )?);
+        }
+        input.set_bindings(bindings)?;
+        Ok(input)
+    }
+
+    pub fn set_bindings(&mut self, bindings: &[Binding]) -> windows::core::Result<()> {
+        let mut retained = HashMap::new();
+        let mut fallback = HashMap::new();
+        let mut registered = Vec::new();
+        let mut free_ids = (1..=0xbfff).filter(|id| !self.hotkeys.contains_key(id));
+        let result = (|| {
+            for &binding in bindings {
+                let chord = (binding.modifiers, binding.key);
+                if let Some((&id, _)) = self
+                    .hotkeys
+                    .iter()
+                    .find(|(_, old)| (old.modifiers, old.key) == chord)
+                {
+                    retained.insert(id, binding);
+                    continue;
+                }
+                let Some(id) = free_ids.next() else {
+                    fallback.insert(chord, binding.action);
+                    continue;
+                };
+                match unsafe {
+                    RegisterHotKey(
+                        None,
+                        id,
+                        HOT_KEY_MODIFIERS(binding.modifiers) | MOD_NOREPEAT,
+                        binding.key,
+                    )
+                } {
                     Ok(()) => {
-                        input.hotkeys.insert(id, binding.action);
+                        registered.push(id);
+                        retained.insert(id, binding);
                     }
                     Err(error) if error.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() => {
-                        DRAG.with_borrow_mut(|state| {
-                            state
-                                .fallback_keys
-                                .insert((binding.modifiers, binding.key), binding.action);
-                        });
+                        fallback.insert(chord, binding.action);
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 }
             }
-            if DRAG.with_borrow(|state| !state.fallback_keys.is_empty()) {
-                input.keyboard_hook = Some(SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(keyboard),
-                    Some(module.into()),
-                    0,
-                )?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for id in registered {
+                let _ = unsafe { UnregisterHotKey(None, id) };
             }
+            return Err(error);
         }
-        Ok(input)
+        for id in self.hotkeys.keys().filter(|id| !retained.contains_key(id)) {
+            let _ = unsafe { UnregisterHotKey(None, *id) };
+        }
+        self.hotkeys = retained;
+        DRAG.with_borrow_mut(|state| state.fallback_keys = fallback);
+        Ok(())
     }
 
     pub fn set_draggable(&mut self, ids: impl IntoIterator<Item = WindowId>) {
@@ -198,8 +237,11 @@ impl Input {
             events.append(&mut DRAG.with_borrow_mut(|drag| std::mem::take(&mut drag.events)));
             match message.message {
                 WM_HOTKEY => {
-                    if let Some(action) = self.hotkeys.get(&(message.wParam.0 as i32)) {
-                        events.push(Event::Action(*action));
+                    if let Some(binding) = self.hotkeys.get(&(message.wParam.0 as i32)) {
+                        let chord = message.lParam.0 as u32;
+                        if (chord & 0xffff, chord >> 16) == (binding.modifiers, binding.key) {
+                            events.push(Event::Action(binding.action));
+                        }
                     }
                 }
                 WM_QUIT => events.push(Event::Quit),
@@ -256,8 +298,11 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 DRAG.with_borrow_mut(|drag| drag.native_down = None);
                 if DRAG.with_borrow(|drag| drag.windows.contains(&id)) {
                     let position = (point.x, point.y);
-                    if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
+                    let win_keys = [VK_LWIN, VK_RWIN].into_iter().filter(|key| key_down(key.0));
+                    if win_keys.clone().next().is_some() {
                         DRAG.with_borrow_mut(|drag| {
+                            drag.drag_win_keys
+                                .extend(win_keys.map(|key| u32::from(key.0)));
                             drag.modifier_drag = Some(id);
                             drag.events.push(Event::DragStart {
                                 id,
@@ -282,19 +327,18 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                             Some(&mut hit),
                         )
                     };
-                    if query.0 != 0
-                        && let Some(event) = native_gesture(id, position, hit as u32)
-                    {
-                        DRAG.with_borrow_mut(|drag| {
-                            drag.native_down = Some((NativeGesture { id, release: None }, event));
-                        });
-                    }
+                    // Custom title bars can start a native move from their client area.
+                    let event =
+                        native_gesture(id, position, if query.0 == 0 { 0 } else { hit as u32 });
+                    DRAG.with_borrow_mut(|drag| {
+                        drag.native_down = Some((NativeGesture { id, release: None }, event));
+                    });
                 }
             }
             WM_LBUTTONUP => {
-                let point = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
-                let cursor = (point.x, point.y);
-                let suppressed = DRAG.with_borrow_mut(|drag| drag.release(cursor));
+                let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                let cursor = (mouse.pt.x, mouse.pt.y);
+                let suppressed = DRAG.with_borrow_mut(|drag| drag.release(cursor, mouse.time));
                 if suppressed {
                     return LRESULT(1);
                 }
@@ -307,7 +351,11 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let key = unsafe { (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode };
+        let input = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let key = input.vkCode;
+        if input.dwExtraInfo == MENU_MASK_TAG {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         let mut mask_menu = false;
         let suppress = match wparam.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => DRAG.with_borrow_mut(|state| {
@@ -323,7 +371,16 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 false
             }),
-            WM_KEYUP | WM_SYSKEYUP => DRAG.with_borrow_mut(|state| state.pressed_keys.remove(&key)),
+            WM_KEYUP | WM_SYSKEYUP => {
+                let (drag_win, fallback) = DRAG.with_borrow_mut(|state| {
+                    (
+                        state.drag_win_keys.remove(&key),
+                        state.pressed_keys.remove(&key),
+                    )
+                });
+                // Replay the release after the mask so Windows clears its Win-key state.
+                (drag_win && send_menu_mask(Some(VIRTUAL_KEY(key as u16)))) || fallback
+            }
             _ => false,
         };
         if suppress {
@@ -337,21 +394,34 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 }
 
 fn mask_modifier_menu() {
+    send_menu_mask(None);
+}
+
+const MENU_MASK_TAG: usize = 0x48574d4b;
+
+fn send_menu_mask(win_release: Option<VIRTUAL_KEY>) -> bool {
     // An intercepted chord looks like a bare Win or Alt press to the shell.
     // Send an unassigned virtual key so releasing the modifier does not open a menu.
     let press = KEYBDINPUT {
         wVk: VIRTUAL_KEY(0xe8),
+        dwExtraInfo: MENU_MASK_TAG,
         ..Default::default()
     };
     let release = KEYBDINPUT {
         dwFlags: KEYEVENTF_KEYUP,
         ..press
     };
-    let input = [press, release].map(|key| INPUT {
+    let win_up = KEYBDINPUT {
+        wVk: win_release.unwrap_or_default(),
+        dwFlags: KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY,
+        ..press
+    };
+    let input = [press, release, win_up].map(|key| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: key },
     });
-    unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+    let input = &input[..if win_release.is_some() { 3 } else { 2 }];
+    unsafe { SendInput(input, size_of::<INPUT>() as i32) as usize == input.len() }
 }
 
 fn modifiers() -> u32 {
@@ -373,21 +443,15 @@ unsafe extern "system" fn native_move(
     _: i32,
     _: i32,
     _: u32,
-    _: u32,
+    time: u32,
 ) {
-    DRAG.with_borrow_mut(|drag| drag.native_move(event, hwnd.0 as WindowId));
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    DRAG.with_borrow_mut(|drag| drag.native_move(event, root.0 as WindowId, time));
 }
 
-fn native_gesture(id: WindowId, cursor: (i32, i32), hit: u32) -> Option<Event> {
+fn native_gesture(id: WindowId, cursor: (i32, i32), hit: u32) -> Event {
     use Direction::{Down, Left, Right, Up};
     let edges = match hit {
-        HTCAPTION => {
-            return Some(Event::DragStart {
-                id,
-                cursor,
-                modifier: false,
-            });
-        }
         HTLEFT => [Some(Left), None],
         HTRIGHT => [Some(Right), None],
         HTTOP => [None, Some(Up)],
@@ -396,9 +460,15 @@ fn native_gesture(id: WindowId, cursor: (i32, i32), hit: u32) -> Option<Event> {
         HTTOPRIGHT => [Some(Right), Some(Up)],
         HTBOTTOMLEFT => [Some(Left), Some(Down)],
         HTBOTTOMRIGHT => [Some(Right), Some(Down)],
-        _ => return None,
+        _ => {
+            return Event::DragStart {
+                id,
+                cursor,
+                modifier: false,
+            };
+        }
     };
-    Some(Event::ResizeStart { id, edges })
+    Event::ResizeStart { id, edges }
 }
 
 pub fn cursor() -> (i32, i32) {
@@ -496,16 +566,16 @@ mod tests {
                     id: 1,
                     release: None,
                 },
-                native_gesture(1, (500, 0), HTCAPTION).unwrap(),
+                native_gesture(1, (500, 0), HTCLIENT),
             )),
             ..DragInput::default()
         };
-        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 2);
-        assert!(!drag.release((-500, 40)));
-        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 1);
-        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 2);
+        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 2, 5);
+        assert!(!drag.release((-500, 40), 10));
+        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 1, 5);
+        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 2, 11);
         assert_eq!(drag.events.len(), 1);
-        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 1);
+        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 1, 11);
         assert!(matches!(
             drag.events.as_slice(),
             [

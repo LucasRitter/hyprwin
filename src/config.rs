@@ -1,9 +1,11 @@
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -65,28 +67,92 @@ pub struct Config {
     pub sticky_rules: Vec<StickyRule>,
 }
 
-impl Config {
-    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let path = std::path::absolute(path)?;
-        let entry = if path.is_dir() {
-            Self::entry_in(&path)?.unwrap_or_else(|| path.join("init.lua"))
+type FileContents = Result<Vec<u8>, io::ErrorKind>;
+type ConfigFiles = Rc<RefCell<HashMap<PathBuf, FileContents>>>;
+
+pub struct ConfigWatch {
+    path: PathBuf,
+    directory: bool,
+    files: ConfigFiles,
+}
+
+impl ConfigWatch {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            directory: path.is_dir(),
+            files: ConfigFiles::default(),
+        }
+    }
+
+    pub fn changed(&self) -> bool {
+        self.files
+            .borrow()
+            .iter()
+            .any(|(path, contents)| fs::read(path).map_err(|error| error.kind()) != *contents)
+    }
+
+    pub fn load(&mut self) -> Result<Config, Box<dyn Error>> {
+        self.files.borrow_mut().clear();
+        let mut entries = if self.directory {
+            vec![self.path.join("init.lua"), self.path.join("hyprwin.lua")]
         } else {
-            path
-        };
-        let source = fs::read_to_string(&entry)
-            .map_err(|error| config_error(format!("{}: {error}", entry.display())))?;
+            vec![self.path.clone()]
+        }
+        .into_iter();
+        let mut entry = entries.next().unwrap();
+        let mut source = read_config_file(&self.files, &entry);
+        if matches!(&source, Err(error) if error.kind() == io::ErrorKind::NotFound)
+            && let Some(legacy) = entries.next()
+        {
+            let legacy_source = read_config_file(&self.files, &legacy);
+            if !matches!(&legacy_source, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                source = legacy_source;
+                entry = legacy;
+            }
+        }
+        let source =
+            source.map_err(|error| config_error(format!("{}: {error}", entry.display())))?;
         let lua = Lua::new();
-        set_module_searcher(&lua, entry.parent().unwrap_or(&entry).to_path_buf())?;
+        set_module_searcher(
+            &lua,
+            entry.parent().unwrap_or(&entry).to_path_buf(),
+            Rc::clone(&self.files),
+        )?;
         let table = lua
             .load(&source)
             .set_name(format!("@{}", entry.display()))
             .eval()?;
-        Self::parse_table(table)
+        Config::parse_table(table)
+    }
+}
+
+fn read_config_file(files: &ConfigFiles, path: &Path) -> io::Result<String> {
+    let bytes = fs::read(path);
+    files.borrow_mut().insert(
+        path.to_owned(),
+        bytes.as_ref().map(Clone::clone).map_err(io::Error::kind),
+    );
+    String::from_utf8(bytes?).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+impl Config {
+    #[cfg(test)]
+    pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
+        ConfigWatch::new(&std::path::absolute(path)?).load()
     }
 
+    #[cfg(test)]
     pub fn load_or_create_default(folder: &Path) -> Result<Self, Box<dyn Error>> {
-        if let Some(entry) = Self::entry_in(folder)? {
-            return Self::load(&entry);
+        Self::ensure_default(folder)?;
+        Self::load(folder)
+    }
+
+    pub fn ensure_default(folder: &Path) -> Result<(), Box<dyn Error>> {
+        for name in ["init.lua", "hyprwin.lua"] {
+            if folder.join(name).try_exists()? {
+                return Ok(());
+            }
         }
 
         fs::create_dir_all(folder)
@@ -107,17 +173,7 @@ impl Config {
             install_default_file(&path, source)
                 .map_err(|error| config_error(format!("{}: {error}", path.display())))?;
         }
-        Self::load(&folder.join("init.lua"))
-    }
-
-    fn entry_in(folder: &Path) -> io::Result<Option<PathBuf>> {
-        for name in ["init.lua", "hyprwin.lua"] {
-            let entry = folder.join(name);
-            if entry.try_exists()? {
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -248,7 +304,7 @@ fn install_default_file(path: &Path, source: &str) -> Result<(), Box<dyn Error>>
     result
 }
 
-fn set_module_searcher(lua: &Lua, folder: PathBuf) -> mlua::Result<()> {
+fn set_module_searcher(lua: &Lua, folder: PathBuf, files: ConfigFiles) -> mlua::Result<()> {
     let package: Table = lua.globals().get("package")?;
     let searchers: Table = package.get("searchers")?;
     let search = lua.create_function(move |lua, name: String| {
@@ -266,7 +322,7 @@ fn set_module_searcher(lua: &Lua, folder: PathBuf) -> mlua::Result<()> {
         let module = segments.fold(folder.clone(), |path, segment| path.join(segment));
         let candidates = [module.with_extension("lua"), module.join("init.lua")];
         for path in &candidates {
-            match fs::read_to_string(path) {
+            match read_config_file(&files, path) {
                 Ok(source) => {
                     let chunk = lua
                         .load(source)
@@ -639,12 +695,22 @@ mod tests {
         fs::write(&legacy, "return { inner_gap = 12 }").unwrap();
         fs::write(&module, "return { gap = 13 }").unwrap();
 
-        let fallback = Config::load(&folder);
+        let mut watch = ConfigWatch::new(&folder);
+        let fallback = watch.load();
+        assert!(!watch.changed());
         fs::write(&init, "return { inner_gap = require('constants').gap }").unwrap();
-        let folder_config = Config::load(&folder);
+        assert!(watch.changed());
+        let folder_config = watch.load();
         let legacy_config = Config::load(&legacy);
+        assert!(!watch.changed());
         fs::remove_file(&module).unwrap();
-        let missing = Config::load(&folder);
+        assert!(watch.changed());
+        let missing = watch.load();
+        assert!(!watch.changed());
+        fs::write(&module, "return { gap = 22 }").unwrap();
+        assert!(watch.changed());
+        assert_eq!(watch.load().unwrap().inner_gap, 22);
+        fs::remove_file(module).unwrap();
         fs::remove_file(init).unwrap();
         fs::remove_file(legacy).unwrap();
         fs::remove_dir(folder).unwrap();
