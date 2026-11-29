@@ -11,8 +11,8 @@ use windows::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
                 DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
-                GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
-                MonitorFromWindow,
+                GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MONITORINFOEXW, MonitorFromWindow,
             },
         },
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
@@ -347,6 +347,20 @@ pub fn rect(id: WindowId) -> Option<Rect> {
             GetWindowRect(hwnd(id), &mut raw).ok()?;
         }
         Some(from_rect(raw))
+    }
+}
+pub fn is_app_fullscreen(id: WindowId) -> bool {
+    unsafe {
+        let h = hwnd(id);
+        if GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).as_bool() && rect(id) == Some(from_rect(info.rcMonitor))
     }
 }
 pub fn move_window(id: WindowId, target: Rect) {

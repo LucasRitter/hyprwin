@@ -89,6 +89,7 @@ enum Change {
     Close(usize),
     Show(usize, SHOW_WINDOW_CMD),
     Resize(usize, i32, i32),
+    SetFrame(usize, WINDOW_STYLE, RECT),
 }
 
 struct Fixture {
@@ -178,6 +179,19 @@ impl Fixture {
                             width,
                             height,
                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .map(|()| id)
+                    },
+                    Change::SetFrame(id, style, bounds) => unsafe {
+                        SetWindowLongW(hwnd(id), GWL_STYLE, (style | WS_VISIBLE).0 as i32);
+                        SetWindowPos(
+                            hwnd(id),
+                            None,
+                            bounds.left,
+                            bounds.top,
+                            bounds.right - bounds.left,
+                            bounds.bottom - bounds.top,
+                            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
                         )
                         .map(|()| id)
                     },
@@ -583,6 +597,29 @@ fn exercise(
     manager.ready()?;
     let moving = fixture.change(Change::Open(displays[0].work))?;
     expect_rect(manager, moving, displays[0].work)?;
+    writeln!(actions, "enter and exit app fullscreen on display 0")?;
+    let display = displays[0];
+    let neighbor = fixture.change(Change::Open(display.work))?;
+    let (first, second) =
+        if display.work.right - display.work.left >= display.work.bottom - display.work.top {
+            (Edge::Left, Edge::Right)
+        } else {
+            (Edge::Top, Edge::Bottom)
+        };
+    let tile = first.half(display.work);
+    let neighbor_tile = second.half(display.work);
+    expect_rect(manager, moving, tile)?;
+    expect_rect(manager, neighbor, neighbor_tile)?;
+    fixture.change(Change::SetFrame(moving, WS_POPUP, display.bounds))?;
+    // Wait through multiple layout passes before checking the fullscreen bounds.
+    thread::sleep(Duration::from_millis(600));
+    expect_rect(manager, moving, display.bounds)?;
+    expect_rect(manager, neighbor, neighbor_tile)?;
+    fixture.change(Change::SetFrame(moving, WS_OVERLAPPEDWINDOW, display.work))?;
+    expect_rect(manager, moving, tile)?;
+    fixture.change(Change::Close(neighbor))?;
+    expect_rect(manager, moving, display.work)?;
+    writeln!(actions, "app fullscreen and tile restoration passed")?;
     for modified in [false, true] {
         for (index, display) in [(1, displays[1]), (0, displays[0])] {
             let work = display.work;

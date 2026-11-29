@@ -173,6 +173,16 @@ struct Managed {
     fullscreen: Option<Fullscreen>,
 }
 
+impl Managed {
+    fn is_fullscreen(&self, id: WindowId) -> bool {
+        self.fullscreen.is_some() || platform::is_app_fullscreen(id)
+    }
+
+    fn app_fullscreen(&self, id: WindowId) -> bool {
+        self.fullscreen.is_none() && platform::is_app_fullscreen(id)
+    }
+}
+
 struct Motion {
     from: Rect,
     to: Rect,
@@ -332,7 +342,7 @@ impl Manager {
                 window.workspace = self.monitors[&destination].active;
                 window.restore_slot = None;
                 if window.floating
-                    && window.fullscreen.is_none()
+                    && !window.is_fullscreen(id)
                     && let Some(rect) = platform::rect(id)
                 {
                     let work = self.monitors[&destination].work;
@@ -420,7 +430,11 @@ impl Manager {
             if retire_window(state, window.hidden_by_us, &mut window.hidden_since, now) {
                 retired.push(*id);
             } else if let Some(state) = state {
-                if window.hidden_since.is_some() {
+                if window.hidden_since.is_some()
+                    || ((self.drag.as_ref().is_some_and(|drag| drag.id == *id)
+                        || self.resize.as_ref().is_some_and(|resize| resize.id == *id))
+                        && window.app_fullscreen(*id))
+                {
                     self.motions.remove(id);
                     if self.drag.as_ref().is_some_and(|drag| drag.id == *id) {
                         self.drag = None;
@@ -535,7 +549,7 @@ impl Manager {
     }
 
     fn target(&mut self, id: WindowId, to: Rect) {
-        if !self.present(id) {
+        if !self.present(id) || self.windows[&id].app_fullscreen(id) {
             self.motions.remove(&id);
             return;
         }
@@ -627,8 +641,9 @@ impl Manager {
             if now < monitor.frames.next {
                 return true;
             }
-            if !platform::window_state(*id)
-                .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
+            if window.app_fullscreen(*id)
+                || !platform::window_state(*id)
+                    .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
             {
                 return false;
             }
@@ -755,7 +770,7 @@ impl Manager {
                 self.remove_tile(id);
                 let window = self.windows.get_mut(&id).unwrap();
                 window.floating = !window.floating;
-                if !window.floating {
+                if !window.floating && !window.app_fullscreen(id) {
                     platform::restore(id);
                 }
                 self.insert_tile(id);
@@ -765,6 +780,9 @@ impl Manager {
                 if self.windows[&id].fullscreen.is_some() {
                     self.leave_fullscreen(id);
                 } else {
+                    if self.windows[&id].app_fullscreen(id) {
+                        return Err("fullscreen_failed");
+                    }
                     let previous = platform::rect(id).ok_or("fullscreen_failed")?;
                     let borderless = Borderless::enter(id).ok_or("fullscreen_failed")?;
                     self.windows.get_mut(&id).unwrap().fullscreen = Some(Fullscreen {
@@ -840,7 +858,7 @@ impl Manager {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
-        if window.fullscreen.is_some() || window.minimized {
+        if window.minimized || window.is_fullscreen(id) {
             return;
         }
         let source = (window.monitor, window.workspace);
@@ -966,7 +984,7 @@ impl Manager {
             .iter()
             .filter(|(id, window)| {
                 self.present(**id)
-                    && window.fullscreen.is_none()
+                    && !window.is_fullscreen(**id)
                     && self
                         .monitors
                         .get(&window.monitor)
@@ -983,7 +1001,7 @@ impl Manager {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
-        if window.floating || window.minimized || window.fullscreen.is_some() {
+        if window.floating || window.minimized || window.is_fullscreen(id) {
             return;
         }
         if let Some(last) = platform::rect(id) {
@@ -1021,7 +1039,7 @@ impl Manager {
             layout.resize_edge(id, area, gap, edge, position);
         }
         for (neighbor, target) in layout.rects(area, gap) {
-            if neighbor != id && self.windows[&neighbor].fullscreen.is_none() {
+            if neighbor != id && !self.windows[&neighbor].is_fullscreen(neighbor) {
                 self.motions.remove(&neighbor);
                 if platform::rect(neighbor).is_some_and(|current| current != target) {
                     platform::move_window(neighbor, target);
@@ -1050,9 +1068,7 @@ impl Manager {
         if !self.animations {
             let motions = std::mem::take(&mut self.motions);
             for (id, motion) in motions {
-                if self.present(id) {
-                    platform::move_window(id, motion.to);
-                }
+                self.target(id, motion.to);
             }
         }
     }
@@ -1066,8 +1082,11 @@ impl Manager {
             // Restoring an app-hidden placement would reopen a window closed to its tray.
             let restore =
                 state.is_some_and(|state| window.hidden_by_us || (state.visible && !state.cloaked));
+            let app_fullscreen = window.app_fullscreen(id);
             window.fullscreen.take();
-            if restore {
+            if app_fullscreen && window.hidden_by_us {
+                platform::show(id, true);
+            } else if restore && !app_fullscreen {
                 platform::restore_placement(id, &window.placement);
             }
         }
