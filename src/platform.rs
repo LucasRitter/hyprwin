@@ -19,10 +19,10 @@ use windows::{
         UI::WindowsAndMessaging::{
             EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
             GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
-            ShowWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_THICKFRAME,
+            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+            SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_CAPTION,
+            WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
         },
     },
     core::{BOOL, PWSTR},
@@ -45,6 +45,34 @@ pub struct Window {
 }
 #[derive(Clone)]
 pub struct Placement(WINDOWPLACEMENT);
+
+#[derive(Clone, Copy, Debug)]
+pub struct WindowState {
+    pub visible: bool,
+    pub cloaked: bool,
+    pub minimized: bool,
+}
+
+pub fn window_state(id: WindowId) -> Option<WindowState> {
+    unsafe {
+        let h = hwnd(id);
+        if !IsWindow(Some(h)).as_bool() {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            size_of::<u32>() as u32,
+        );
+        Some(WindowState {
+            visible: IsWindowVisible(h).as_bool(),
+            cloaked: cloaked != 0,
+            minimized: IsIconic(h).as_bool(),
+        })
+    }
+}
 
 fn hwnd(id: WindowId) -> HWND {
     HWND(id as *mut _)
@@ -206,9 +234,6 @@ pub fn focus(id: WindowId) {
 pub fn is_window(id: WindowId) -> bool {
     unsafe { IsWindow(Some(hwnd(id))).as_bool() }
 }
-pub fn is_minimized(id: WindowId) -> bool {
-    unsafe { IsIconic(hwnd(id)).as_bool() }
-}
 pub fn rect(id: WindowId) -> Option<Rect> {
     unsafe {
         let mut raw = RECT::default();
@@ -250,13 +275,21 @@ pub fn move_window(id: WindowId, target: Rect) {
         }
     }
 }
-pub fn show(id: WindowId, visible: bool) {
+pub fn show(id: WindowId, visible: bool) -> bool {
     unsafe {
         let hwnd = hwnd(id);
         if IsWindowVisible(hwnd).as_bool() != visible {
-            let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+            let command = if !visible {
+                SW_HIDE
+            } else if IsIconic(hwnd).as_bool() {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_SHOWNA
+            };
+            return ShowWindow(hwnd, command).as_bool() != visible;
         }
     }
+    false
 }
 pub fn restore(id: WindowId) {
     let Some(Placement(mut placement)) = capture(id) else {

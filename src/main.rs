@@ -10,6 +10,8 @@ mod layout;
 mod manager;
 #[cfg(windows)]
 mod platform;
+#[cfg(windows)]
+mod tray;
 
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
@@ -69,8 +71,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = if let Some(path) = path {
         config::Config::load(&path)?
-    } else if let Some(appdata) = std::env::var_os("APPDATA") {
-        let path = PathBuf::from(appdata).join("HyprWin").join("hyprwin.lua");
+    } else if let Some(home) = std::env::home_dir() {
+        let path = home.join(".config").join("hyprwin").join("hyprwin.lua");
         if path.try_exists()? {
             config::Config::load(&path)?
         } else {

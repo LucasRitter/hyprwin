@@ -3,8 +3,28 @@ use crate::config::{Action, Config};
 use crate::input::{self, Borderless, Event, Input};
 use crate::layout::{Direction, Layout, Rect, WindowId};
 use crate::platform;
+use crate::tray::{Tray, TrayAction};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::time::{Duration, Instant};
+
+const HIDDEN_GRACE: Duration = Duration::from_millis(500);
+
+fn retire_window(
+    state: Option<platform::WindowState>,
+    hidden_by_us: bool,
+    hidden_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(state) = state else {
+        return true;
+    };
+    if hidden_by_us || (state.visible && !state.cloaked) {
+        *hidden_since = None;
+        return false;
+    }
+    now.duration_since(*hidden_since.get_or_insert(now)) >= HIDDEN_GRACE
+}
 
 #[derive(Default)]
 struct Workspace {
@@ -42,7 +62,10 @@ struct Managed {
     workspace: u8,
     floating: bool,
     minimized: bool,
-    shown: bool,
+    hidden_by_us: bool,
+    hidden_since: Option<Instant>,
+    exe: String,
+    process_id: u32,
     placement: platform::Placement,
     fullscreen: Option<Fullscreen>,
 }
@@ -79,10 +102,13 @@ struct Manager {
     motions: HashMap<WindowId, Motion>,
     drag: Option<Drag>,
     resize: Option<Resize>,
+    tiling: bool,
+    animations: bool,
 }
 
 impl Manager {
     fn new(config: Config, allowlist: Vec<u32>) -> Self {
+        let animations = !config.animation_duration.is_zero();
         Self {
             config,
             allowlist,
@@ -91,6 +117,8 @@ impl Manager {
             motions: HashMap::new(),
             drag: None,
             resize: None,
+            tiling: true,
+            animations,
         }
     }
 
@@ -136,33 +164,7 @@ impl Manager {
                 .and_modify(|state| state.work = monitor.work)
                 .or_insert_with(|| Monitor::new(monitor.work));
         }
-        let closed: Vec<_> = self
-            .windows
-            .keys()
-            .copied()
-            .filter(|id| !platform::is_window(*id))
-            .collect();
-        for id in closed {
-            self.remove_tile(id);
-            self.windows.remove(&id);
-        }
-        let minimized: Vec<_> = self
-            .windows
-            .iter()
-            .filter_map(|(id, window)| {
-                let minimized = platform::is_minimized(*id);
-                (window.minimized != minimized).then_some((*id, minimized))
-            })
-            .collect();
-        for (id, minimized) in minimized {
-            if minimized {
-                self.remove_tile(id);
-            }
-            self.windows.get_mut(&id).unwrap().minimized = minimized;
-            if !minimized {
-                self.insert_tile(id);
-            }
-        }
+        self.refresh_windows();
         if let Some(destination) = ids.iter().copied().min() {
             let displaced: Vec<_> = self
                 .windows
@@ -198,7 +200,11 @@ impl Manager {
         }
         for window in platform::windows() {
             if let Some(managed) = self.windows.get(&window.id) {
-                if window.maximized && !managed.floating && managed.fullscreen.is_none() {
+                if window.maximized
+                    && !managed.floating
+                    && managed.fullscreen.is_none()
+                    && self.present(window.id)
+                {
                     platform::restore(window.id);
                 }
                 continue;
@@ -228,18 +234,82 @@ impl Manager {
                     workspace,
                     floating: self.config.floats(&window.exe),
                     minimized: false,
-                    shown: true,
+                    hidden_by_us: false,
+                    hidden_since: None,
+                    exe: window.exe.clone(),
+                    process_id: window.process_id,
                     placement,
                     fullscreen: None,
                 },
             );
-            if window.maximized && !self.windows[&window.id].floating {
+            if window.maximized && !self.windows[&window.id].floating && self.present(window.id) {
                 platform::restore(window.id);
             }
             self.insert_tile(window.id);
         }
         self.remember_focus();
         self.relayout();
+    }
+
+    fn refresh_windows(&mut self) {
+        let now = Instant::now();
+        let mut retired = Vec::new();
+        let mut minimized = Vec::new();
+        let mut changed = false;
+        for (id, window) in &mut self.windows {
+            let state = platform::window_state(*id);
+            let previous_hide = window.hidden_since;
+            if retire_window(state, window.hidden_by_us, &mut window.hidden_since, now) {
+                retired.push(*id);
+            } else if let Some(state) = state {
+                if window.hidden_since.is_some() {
+                    self.motions.remove(id);
+                    if self.drag.as_ref().is_some_and(|drag| drag.id == *id) {
+                        self.drag = None;
+                    }
+                    if self.resize.as_ref().is_some_and(|resize| resize.id == *id) {
+                        self.resize = None;
+                    }
+                }
+                if window.minimized != state.minimized {
+                    minimized.push((*id, state.minimized));
+                }
+            }
+            changed |= previous_hide != window.hidden_since;
+        }
+        changed |= !retired.is_empty() || !minimized.is_empty();
+        for id in retired {
+            self.remove_tile(id);
+            self.windows.remove(&id);
+            if self.drag.as_ref().is_some_and(|drag| drag.id == id) {
+                self.drag = None;
+            }
+            if self.resize.as_ref().is_some_and(|resize| resize.id == id) {
+                self.resize = None;
+            }
+        }
+        for (id, minimized) in minimized {
+            if minimized {
+                self.remove_tile(id);
+                if self.drag.as_ref().is_some_and(|drag| drag.id == id) {
+                    self.drag = None;
+                }
+                if self.resize.as_ref().is_some_and(|resize| resize.id == id) {
+                    self.resize = None;
+                }
+            }
+            self.windows.get_mut(&id).unwrap().minimized = minimized;
+            if !minimized {
+                self.insert_tile(id);
+            }
+        }
+        if changed {
+            if self.drag.is_some() {
+                self.update_drag(true);
+            } else {
+                self.relayout();
+            }
+        }
     }
 
     fn remember_focus(&mut self) {
@@ -253,7 +323,20 @@ impl Manager {
     }
 
     fn focused(&self) -> Option<WindowId> {
-        platform::foreground().filter(|id| self.windows.contains_key(id))
+        platform::foreground().filter(|id| self.present(*id))
+    }
+
+    fn present(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|window| {
+            !window.hidden_by_us
+                && window.hidden_since.is_none()
+                && self
+                    .monitors
+                    .get(&window.monitor)
+                    .is_some_and(|monitor| monitor.active == window.workspace)
+                && platform::window_state(id)
+                    .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
+        })
     }
 
     fn current_monitor(&self) -> Option<usize> {
@@ -270,6 +353,10 @@ impl Manager {
     }
 
     fn target(&mut self, id: WindowId, to: Rect) {
+        if !self.present(id) {
+            self.motions.remove(&id);
+            return;
+        }
         if self.motions.get(&id).is_some_and(|motion| motion.to == to) {
             return;
         }
@@ -280,7 +367,7 @@ impl Manager {
             self.motions.remove(&id);
             return;
         }
-        if self.config.animation_duration.is_zero() {
+        if !self.animations || self.config.animation_duration.is_zero() {
             self.motions.remove(&id);
             platform::move_window(id, to);
         } else {
@@ -320,9 +407,19 @@ impl Manager {
                 .monitors
                 .get(&window.monitor)
                 .is_some_and(|monitor| monitor.active == window.workspace);
-            if window.shown != active {
-                platform::show(*id, active);
-                window.shown = active;
+            if active && window.hidden_by_us {
+                platform::show(*id, true);
+                window.hidden_by_us = false;
+            } else if !active
+                && let Some(state) = platform::window_state(*id)
+                && state.visible
+                && !state.cloaked
+                && (window.hidden_by_us || window.hidden_since.is_none())
+            {
+                window.hidden_by_us |= platform::show(*id, false);
+            }
+            if !active {
+                self.motions.remove(id);
             }
             if active && !window.minimized && window.fullscreen.is_some() {
                 targets.retain(|(target, _)| target != id);
@@ -340,7 +437,13 @@ impl Manager {
         let now = Instant::now();
         let duration = self.config.animation_duration.as_secs_f64();
         self.motions.retain(|id, motion| {
-            if !platform::is_window(*id) {
+            if self
+                .windows
+                .get(id)
+                .is_none_or(|window| window.hidden_by_us)
+                || !platform::window_state(*id)
+                    .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
+            {
                 return false;
             }
             let progress = if duration == 0.0 {
@@ -367,16 +470,14 @@ impl Manager {
             .workspaces
             .get(&active)
             .and_then(|workspace| workspace.focused);
-        let id = preferred
-            .filter(|id| self.windows.get(id).is_some_and(|window| !window.minimized))
-            .or_else(|| {
-                self.windows
-                    .iter()
-                    .find(|(_, window)| {
-                        window.monitor == monitor && window.workspace == active && !window.minimized
-                    })
-                    .map(|(id, _)| *id)
-            });
+        let id = preferred.filter(|id| self.present(*id)).or_else(|| {
+            self.windows
+                .iter()
+                .find(|(id, window)| {
+                    window.monitor == monitor && window.workspace == active && self.present(**id)
+                })
+                .map(|(id, _)| *id)
+        });
         if let Some(id) = id {
             platform::focus(id);
         }
@@ -385,6 +486,9 @@ impl Manager {
     fn action(&mut self, action: Action) -> bool {
         if action == Action::Exit {
             return false;
+        }
+        if !self.tiling {
+            return true;
         }
         if self.drag.take().is_some() {
             self.relayout();
@@ -476,6 +580,9 @@ impl Manager {
     }
 
     fn start_drag(&mut self, id: WindowId, cursor: (i32, i32), modifier: bool) {
+        if !self.tiling || !self.present(id) {
+            return;
+        }
         let Some(window) = self.windows.get(&id) else {
             return;
         };
@@ -585,10 +692,13 @@ impl Manager {
     }
 
     fn draggable(&self) -> Vec<WindowId> {
+        if !self.tiling {
+            return Vec::new();
+        }
         self.windows
             .iter()
-            .filter(|(_, window)| {
-                !window.minimized
+            .filter(|(id, window)| {
+                self.present(**id)
                     && window.fullscreen.is_none()
                     && self
                         .monitors
@@ -600,6 +710,9 @@ impl Manager {
     }
 
     fn start_resize(&mut self, id: WindowId, edges: [Option<Direction>; 2]) {
+        if !self.tiling || !self.present(id) {
+            return;
+        }
         let Some(window) = self.windows.get(&id) else {
             return;
         };
@@ -655,28 +768,196 @@ impl Manager {
         self.resize = None;
         self.relayout();
     }
+
+    fn toggle_tiling(&mut self) {
+        self.tiling = !self.tiling;
+        if self.tiling {
+            self.sync();
+        } else {
+            self.release();
+        }
+    }
+
+    fn toggle_animations(&mut self) {
+        self.animations = !self.animations;
+        if !self.animations {
+            let motions = std::mem::take(&mut self.motions);
+            for (id, motion) in motions {
+                if self.present(id) {
+                    platform::move_window(id, motion.to);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.drag = None;
+        self.resize = None;
+        self.motions.clear();
+        for (id, mut window) in self.windows.drain() {
+            let state = platform::window_state(id);
+            // Restoring an app-hidden placement would reopen a window closed to its tray.
+            let restore =
+                state.is_some_and(|state| window.hidden_by_us || (state.visible && !state.cloaked));
+            window.fullscreen.take();
+            if restore {
+                platform::restore_placement(id, &window.placement);
+            }
+        }
+        for monitor in self.monitors.values_mut() {
+            for workspace in monitor.workspaces.values_mut() {
+                *workspace = Workspace::default();
+            }
+        }
+    }
+
+    fn diagnostics(&self) -> String {
+        let mut text = format!(
+            "Tiling: {}\r\nAnimations: {} (configured: {} ms)\r\n",
+            if self.tiling { "enabled" } else { "paused" },
+            if self.animations {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            self.config.animation_duration.as_millis(),
+        );
+        let mut monitors = platform::monitors();
+        monitors.sort_by_key(|monitor| monitor.id);
+        for live in monitors {
+            let _ = writeln!(
+                text,
+                "\r\nMonitor {:#x}: {}x{} at {},{}\r",
+                live.id, live.work.width, live.work.height, live.work.x, live.work.y,
+            );
+            let Some(monitor) = self.monitors.get(&live.id) else {
+                continue;
+            };
+            for number in monitor.workspaces.keys() {
+                let _ = writeln!(
+                    text,
+                    "  Workspace {number}{}\r",
+                    if *number == monitor.active {
+                        " (active)"
+                    } else {
+                        ""
+                    },
+                );
+                let mut windows: Vec<_> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, window)| window.monitor == live.id && window.workspace == *number)
+                    .collect();
+                windows.sort_by_key(|(id, _)| **id);
+                for (id, window) in windows {
+                    let Some(state) = platform::window_state(*id) else {
+                        continue;
+                    };
+                    let _ = writeln!(
+                        text,
+                        "    {} PID {} HWND {id:#x}: {}{}{}{}{}\r",
+                        window.exe,
+                        window.process_id,
+                        if state.visible { "visible" } else { "hidden" },
+                        if state.cloaked { ", cloaked" } else { "" },
+                        if state.minimized { ", minimized" } else { "" },
+                        if window.hidden_by_us {
+                            ", workspace-hidden"
+                        } else {
+                            ""
+                        },
+                        if window.hidden_since.is_some() {
+                            ", hide grace"
+                        } else {
+                            ""
+                        },
+                    );
+                    let _ = writeln!(
+                        text,
+                        "      {}{}\r",
+                        if window.floating { "floating" } else { "tiled" },
+                        if window.fullscreen.is_some() {
+                            ", fullscreen"
+                        } else {
+                            ""
+                        },
+                    );
+                }
+            }
+        }
+        let _ = writeln!(text, "\r\nOther eligible windows (not managed):\r");
+        let mut windows = platform::windows();
+        windows.sort_by_key(|window| window.id);
+        for window in windows {
+            if self.windows.contains_key(&window.id) {
+                continue;
+            }
+            let _ = writeln!(
+                text,
+                "  {} PID {} HWND {:#x} Monitor {:#x}: {}{}\r",
+                window.exe,
+                window.process_id,
+                window.id,
+                window.monitor,
+                if window.visible { "visible" } else { "hidden" },
+                if window.minimized { ", minimized" } else { "" },
+            );
+        }
+        text
+    }
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        for (id, window) in &mut self.windows {
-            if platform::is_window(*id) {
-                window.fullscreen.take();
-                platform::restore_placement(*id, &window.placement);
-            }
-        }
+        self.release();
     }
 }
 
 pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Input::new(&config.bindings)?;
     let mut manager = Manager::new(config, allowlist);
+    let mut tray = match Tray::new() {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            eprintln!("Could not initialize system tray: {error}");
+            None
+        }
+    };
     manager.sync();
+    if let Some(tray) = &tray {
+        tray.set_toggles(manager.tiling, manager.animations);
+    }
     let mut last_sync = Instant::now();
+    let mut last_diagnostics = Instant::now();
+    let mut diagnostics_due = true;
     loop {
-        for event in input.poll() {
+        let events = input.poll();
+        let mut transitioned = false;
+        if let Some(tray) = &mut tray {
+            for action in tray.take_actions() {
+                match action {
+                    TrayAction::Exit => return Ok(()),
+                    TrayAction::ToggleTiling => {
+                        manager.toggle_tiling();
+                        transitioned = true;
+                        last_sync = Instant::now();
+                        input.set_draggable(manager.draggable());
+                    }
+                    TrayAction::ToggleAnimations => manager.toggle_animations(),
+                    TrayAction::ToggleDiagnostics => tray.toggle_diagnostics(),
+                }
+                tray.set_toggles(manager.tiling, manager.animations);
+                diagnostics_due = true;
+            }
+        }
+        if manager.tiling {
+            manager.refresh_windows();
+        }
+        for event in events {
             match event {
                 Event::Action(Action::Exit) => return Ok(()),
+                Event::Quit => return Ok(()),
+                _ if !manager.tiling || transitioned => {}
                 Event::Action(action) if manager.resize.is_none() => {
                     if !manager.action(action) {
                         return Ok(());
@@ -691,10 +972,11 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
                 Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
                 Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
                 Event::DragEnd => manager.finish_drag(),
-                Event::Quit => return Ok(()),
             }
         }
-        if manager.resize.is_some() {
+        if !manager.tiling {
+            // Keep pumping messages for tray commands and the exit hotkey while paused.
+        } else if manager.resize.is_some() {
             manager.update_resize();
         } else if manager.drag.is_some() {
             manager.update_drag(false);
@@ -707,6 +989,14 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
         }
         input.set_draggable(manager.draggable());
         manager.animate();
+        if let Some(tray) = &tray
+            && tray.diagnostics_visible()
+            && (diagnostics_due || last_diagnostics.elapsed() >= Duration::from_millis(500))
+        {
+            tray.set_diagnostics(&manager.diagnostics());
+            last_diagnostics = Instant::now();
+            diagnostics_due = false;
+        }
         std::thread::sleep(Duration::from_millis(8));
     }
 }
@@ -714,6 +1004,98 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_state(visible: bool, cloaked: bool, minimized: bool) -> platform::WindowState {
+        platform::WindowState {
+            visible,
+            cloaked,
+            minimized,
+        }
+    }
+
+    #[test]
+    fn invalid_windows_retire_without_grace_even_when_workspace_hidden() {
+        assert!(retire_window(None, true, &mut None, Instant::now()));
+    }
+
+    #[test]
+    fn app_hide_and_cloak_use_the_first_observation_for_grace() {
+        let start = Instant::now();
+        for state in [
+            window_state(false, false, false),
+            window_state(true, true, false),
+        ] {
+            let mut since = None;
+            assert!(!retire_window(Some(state), false, &mut since, start));
+            assert!(!retire_window(
+                Some(state),
+                false,
+                &mut since,
+                start + Duration::from_millis(499),
+            ));
+            assert!(retire_window(
+                Some(state),
+                false,
+                &mut since,
+                start + HIDDEN_GRACE
+            ));
+        }
+    }
+
+    #[test]
+    fn showing_again_resets_hide_grace() {
+        let start = Instant::now();
+        let mut since = None;
+        let hidden = Some(window_state(false, false, false));
+        assert!(!retire_window(hidden, false, &mut since, start));
+        assert!(!retire_window(
+            Some(window_state(true, false, false)),
+            false,
+            &mut since,
+            start + Duration::from_millis(300),
+        ));
+        assert_eq!(since, None);
+        assert!(!retire_window(
+            hidden,
+            false,
+            &mut since,
+            start + HIDDEN_GRACE
+        ));
+        assert_eq!(since, Some(start + HIDDEN_GRACE));
+    }
+
+    #[test]
+    fn workspace_hidden_and_visible_minimized_windows_keep_their_membership() {
+        let now = Instant::now();
+        let mut since = Some(now - HIDDEN_GRACE);
+        assert!(!retire_window(
+            Some(window_state(false, true, true)),
+            true,
+            &mut since,
+            now,
+        ));
+        assert_eq!(since, None);
+        assert!(!retire_window(
+            Some(window_state(true, false, true)),
+            false,
+            &mut since,
+            now,
+        ));
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn animation_toggle_keeps_the_configured_duration() {
+        let config = Config::default();
+        let duration = config.animation_duration;
+        let mut manager = Manager::new(config, Vec::new());
+        assert!(manager.animations);
+        manager.toggle_animations();
+        assert!(!manager.animations);
+        manager.toggle_animations();
+        assert!(manager.animations);
+        assert_eq!(manager.config.animation_duration, duration);
+    }
 
     #[test]
     fn numbered_workspaces_keep_independent_trees() {

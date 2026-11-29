@@ -129,6 +129,10 @@ impl Input {
         DRAG.with_borrow_mut(|drag| {
             drag.windows.clear();
             drag.windows.extend(ids);
+            if drag.windows.is_empty() {
+                drag.native_down = None;
+                drag.native_gesture = false;
+            }
         });
     }
 

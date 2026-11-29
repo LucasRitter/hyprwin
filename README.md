@@ -17,6 +17,17 @@ Use `Win+Ctrl+Q` or press `Ctrl+C` in the HyprWin console to quit and restore ma
 
 HyprWin uses each monitor's Windows work area and leaves room for the taskbar. Its numbered workspaces operate within the current Windows desktop. Dialogs, fixed-size windows, and elevated apps stay under Windows control.
 
+## System tray
+
+Right-click the HyprWin icon in the Windows notification area. If needed, open the taskbar's hidden icons.
+
+| Menu item | Action |
+| --- | --- |
+| Toggle Tiling | Release managed windows and reveal hidden workspaces. Select again to resume tiling. |
+| Toggle Diagnostics | Show or hide live monitor, workspace, and window status. |
+| Toggle Animations | Switch between animated transitions and immediate moves. |
+| Exit | Quit HyprWin and restore managed windows. |
+
 ## Controls
 
 | Shortcut | Action |
@@ -35,8 +46,14 @@ The floating and fullscreen shortcuts follow the CachyOS Hyprland defaults. Conf
 
 ## Lua configuration
 
-Copy [examples/hyprwin.lua](examples/hyprwin.lua) to `%APPDATA%\HyprWin\hyprwin.lua`. To use another file, start HyprWin with `--config PATH`. Restart HyprWin after changes.
+Copy [examples/hyprwin.lua](examples/hyprwin.lua) to `~/.config/hyprwin/hyprwin.lua` (`%USERPROFILE%\.config\hyprwin\hyprwin.lua`). To use another file, start HyprWin with `--config PATH`. Restart HyprWin after changes.
 
 Return one Lua table. Omit a setting to use its default. `layout = "bsp"` selects the initial layout. Set `animation_duration_ms = 0` for immediate moves. Use `float_rules` to list executable names that should start floating. If you supply `bindings`, provide the complete set of shortcuts you want.
+
+Set `easing` to `"linear"`, `"ease_in_out_cubic"`, or `"ease_out_cubic"` (the default). For a custom cubic Bézier curve, supply four numbers in `{ x1, y1, x2, y2 }` order. Each number must be between 0 and 1.
+
+```lua
+return { easing = { 0.22, 1, 0.36, 1 }, animation_duration_ms = 240 }
+```
 
 For a scoped desktop test, repeat `--only-pid PID` for each disposable app process you want HyprWin to manage.
