@@ -1,5 +1,5 @@
 -- HyprWin uses Lua 5.4. This file returns one configuration table.
-return {
+local config = {
     layout = "bsp",
     inner_gap = 8,
     outer_gap = 8,
@@ -19,10 +19,21 @@ return {
         { modifiers = { "win", "alt", "shift" }, key = "right", action = "swap", direction = "right" },
         { modifiers = { "win", "alt", "shift" }, key = "up", action = "swap", direction = "up" },
         { modifiers = { "win", "alt", "shift" }, key = "down", action = "swap", direction = "down" },
-        { modifiers = { "win", "ctrl" }, key = "1", action = "workspace", workspace = 1 },
-        { modifiers = { "win", "ctrl", "shift" }, key = "1", action = "move_to_workspace", workspace = 1 },
     },
 
     -- Exact executable names; matching ignores case. Wildcards are not supported.
-    float_rules = { "notepad.exe", "calc.exe" },
+    float_rules = {}, -- For example: { "notepad.exe" }
 }
+
+for workspace = 1, 9 do
+    local key = tostring(workspace)
+    table.insert(config.bindings, {
+        modifiers = { "win", "ctrl" }, key = key, action = "workspace", workspace = workspace,
+    })
+    table.insert(config.bindings, {
+        modifiers = { "win", "ctrl", "shift" }, key = key,
+        action = "move_to_workspace", workspace = workspace,
+    })
+end
+
+return config

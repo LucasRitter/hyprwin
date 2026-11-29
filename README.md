@@ -1,5 +1,42 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# hypr-win
+# HyprWin
 
-Created in [T3 Code](https://t3.codes).
+HyprWin is a Rust window manager for Windows inspired by Hyprland. It tiles resizable windows with binary space partitioning (BSP) and animates changes to their positions and sizes.
+
+## Build and run
+
+Install Rust for Windows and the Visual Studio C++ Build Tools with the Windows SDK. Build from the project directory, then start HyprWin as a regular user.
+
+```powershell
+cargo build --release --locked
+.\target\release\hyprwin.exe
+```
+
+Use `Win+Ctrl+Q` or press `Ctrl+C` in the HyprWin console to quit and restore managed windows. Leave the console open while HyprWin runs.
+
+HyprWin uses each monitor's Windows work area and leaves room for the taskbar. Its numbered workspaces operate within the current Windows desktop. Dialogs, fixed-size windows, and elevated apps stay under Windows control.
+
+## Controls
+
+| Shortcut | Action |
+| --- | --- |
+| `Win+Alt+Space` | Toggle the focused window between tiled and floating |
+| `Win+F` | Toggle borderless fullscreen within the current monitor's work area |
+| `Win+Alt+Arrow` | Focus a window in that direction |
+| `Win+Alt+Shift+Arrow` | Swap the focused tile with a neighboring tile |
+| `Win+Ctrl+1–9` | Switch the current monitor's workspace |
+| `Win+Ctrl+Shift+1–9` | Move the focused window to the specified workspace on that monitor |
+| `Win+Ctrl+Q` | Quit |
+
+Drag a managed window by its title bar or hold `Win` and drag with the left mouse button. The surrounding tiles move to preview the new slot. Release the mouse button to place the window. To retile a floating window, drag it to the edge of an existing tile.
+
+The floating and fullscreen shortcuts follow the CachyOS Hyprland defaults. Configured shortcuts take precedence over overlapping Windows shortcuts while HyprWin is running. Change bindings in Lua to keep a Windows shortcut. [CachyOS keybindings](https://github.com/CachyOS/wiki/blob/next/src/content/docs/configuration/desktop_environments/hyprland.mdx#keybinds)
+
+## Lua configuration
+
+Copy [examples/hyprwin.lua](examples/hyprwin.lua) to `%APPDATA%\HyprWin\hyprwin.lua`. To use another file, start HyprWin with `--config PATH`. Restart HyprWin after changes.
+
+Return one Lua table. Omit a setting to use its default. `layout = "bsp"` selects the initial layout. Set `animation_duration_ms = 0` for immediate moves. Use `float_rules` to list executable names that should start floating. If you supply `bindings`, provide the complete set of shortcuts you want.
+
+For a scoped desktop test, repeat `--only-pid PID` for each disposable app process you want HyprWin to manage.
