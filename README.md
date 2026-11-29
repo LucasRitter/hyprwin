@@ -103,11 +103,25 @@ Return one Lua table. Omit a setting to use its default. `layout = "bsp"` select
 
 Set `easing` to `"linear"`, `"ease_in_out_cubic"`, or `"ease_out_cubic"` (the default). For a custom cubic Bézier curve, supply four numbers in `{ x1, y1, x2, y2 }` order. Each number must be between 0 and 1.
 
+HyprWin paces animations, modifier dragging, and neighboring tile adjustments during a resize at the destination monitor's reported refresh rate. It uses 60 Hz if Windows does not report a rate. Windows controls the active window during a native title-bar drag or border resize.
+
 ```lua
 return { easing = { 0.22, 1, 0.36, 1 }, animation_duration_ms = 240 }
 ```
 
 For a scoped desktop test, repeat `--only-pid PID` for each disposable app process you want HyprWin to manage.
+
+### Editor completion
+
+Open the config folder in an editor with LuaLS or compatible EmmyLua annotation support. Fresh configs include `hyprwin.d.lua`. For an existing config, run this command from its folder:
+
+```powershell
+hyprwin generate-definitions --output hyprwin.d.lua
+```
+
+Add `---@type HyprWin.Config` immediately above the local table that your entry file returns. For individual modules, use types such as `HyprWin.Binding[]` and `HyprWin.StickyRule[]`.
+
+Run `hyprwin generate-definitions` to print the file to stdout. The `--output` option writes UTF-8 and requires a new file path.
 
 ## Sticky bars
 

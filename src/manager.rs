@@ -1,4 +1,4 @@
-use crate::animation;
+use crate::animation::{self, FrameClock};
 use crate::config::{Action, Config, Edge};
 use crate::input::{self, Borderless, Event, Input};
 use crate::ipc;
@@ -112,15 +112,17 @@ fn occupies_system_reservation(bar: Rect, screen: Rect, work: Rect) -> bool {
 struct Monitor {
     screen: Rect,
     work: Rect,
+    frames: FrameClock,
     active: u8,
     workspaces: BTreeMap<u8, Workspace>,
 }
 
 impl Monitor {
-    fn new(screen: Rect, work: Rect) -> Self {
+    fn new(screen: Rect, work: Rect, refresh_hz: Option<u32>, now: Instant) -> Self {
         Self {
             screen,
             work,
+            frames: FrameClock::new(refresh_hz, now),
             active: 1,
             workspaces: BTreeMap::from([(1, Workspace::default())]),
         }
@@ -263,6 +265,7 @@ impl Manager {
             }
         }
         let ids: HashSet<_> = available.iter().map(|monitor| monitor.id).collect();
+        let now = Instant::now();
         for monitor in &available {
             let bars: Vec<_> = sticky
                 .iter()
@@ -275,8 +278,9 @@ impl Manager {
                 .and_modify(|state| {
                     state.screen = monitor.screen;
                     state.work = work;
+                    state.frames.set_refresh_rate(monitor.refresh_hz, now);
                 })
-                .or_insert_with(|| Monitor::new(monitor.screen, work));
+                .or_insert_with(|| Monitor::new(monitor.screen, work, monitor.refresh_hz, now));
         }
         self.refresh_windows();
         if let Some(destination) = ids.iter().copied().min() {
@@ -550,16 +554,20 @@ impl Manager {
         }
     }
 
-    fn animate(&mut self) {
-        let now = Instant::now();
+    fn animate(&mut self, now: Instant) {
         let duration = self.config.animation_duration.as_secs_f64();
         self.motions.retain(|id, motion| {
-            if self
-                .windows
-                .get(id)
-                .is_none_or(|window| window.hidden_by_us)
-                || !platform::window_state(*id)
-                    .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
+            let Some(window) = self.windows.get(id).filter(|window| !window.hidden_by_us) else {
+                return false;
+            };
+            let Some(monitor) = self.monitors.get(&window.monitor) else {
+                return false;
+            };
+            if now < monitor.frames.next {
+                return true;
+            }
+            if !platform::window_state(*id)
+                .is_some_and(|state| state.visible && !state.cloaked && !state.minimized)
             {
                 return false;
             }
@@ -579,6 +587,39 @@ impl Manager {
             );
             progress < 1.0
         });
+    }
+
+    fn gesture_monitor(&self) -> Option<usize> {
+        if let Some(resize) = &self.resize {
+            return self.windows.get(&resize.id).map(|window| window.monitor);
+        }
+        let drag = self.drag.as_ref()?;
+        Some(self.drag_monitor(input::cursor(), drag.source.0))
+    }
+
+    fn update_frames(&mut self, now: Instant) -> Option<Instant> {
+        let gesture_monitor = self.gesture_monitor();
+        if gesture_monitor
+            .and_then(|id| self.monitors.get(&id))
+            .is_some_and(|monitor| now >= monitor.frames.next)
+        {
+            if self.resize.is_some() {
+                self.update_resize();
+            } else {
+                self.update_drag(false);
+            }
+        }
+        self.animate(now);
+        for monitor in self.monitors.values_mut() {
+            monitor.frames.advance(now);
+        }
+
+        self.motions
+            .keys()
+            .filter_map(|id| self.windows.get(id).map(|window| window.monitor))
+            .chain(gesture_monitor)
+            .filter_map(|id| self.monitors.get(&id).map(|monitor| monitor.frames.next))
+            .min()
     }
 
     fn focus_workspace(&mut self, monitor: usize) {
@@ -785,12 +826,7 @@ impl Manager {
                     },
                 );
             }
-            let monitor = self
-                .monitors
-                .iter()
-                .find(|(_, monitor)| monitor.screen.contains(cursor.0, cursor.1))
-                .map(|(id, _)| *id)
-                .unwrap_or(drag.source.0);
+            let monitor = self.drag_monitor(cursor, drag.source.0);
             let workspace = self.monitors[&monitor].active;
             drag.target = (monitor, workspace);
             let layout = &self.monitors[&monitor].workspaces[&workspace].layout;
@@ -813,6 +849,13 @@ impl Manager {
         } else {
             self.drag = Some(drag);
         }
+    }
+
+    fn drag_monitor(&self, cursor: (i32, i32), source: usize) -> usize {
+        self.monitors
+            .iter()
+            .find(|(_, monitor)| monitor.screen.contains(cursor.0, cursor.1))
+            .map_or(source, |(id, _)| *id)
     }
 
     fn finish_drag(&mut self) {
@@ -984,8 +1027,13 @@ impl Manager {
                 .map_or(live.work, |monitor| monitor.work);
             let _ = writeln!(
                 text,
-                "\r\nMonitor {:#x}: {}x{} at {},{}\r",
-                live.id, work.width, work.height, work.x, work.y,
+                "\r\nMonitor {:#x}: {}x{} at {},{} ({} Hz)\r",
+                live.id,
+                work.width,
+                work.height,
+                work.x,
+                work.y,
+                live.refresh_hz.unwrap_or(60),
             );
             let Some(monitor) = self.monitors.get(&live.id) else {
                 continue;
@@ -1093,80 +1141,88 @@ pub fn run(
     let mut last_sync = Instant::now();
     let mut last_diagnostics = Instant::now();
     let mut diagnostics_due = true;
+    let mut next_poll = Instant::now();
     loop {
-        let events = input.poll();
-        let mut transitioned = false;
-        if let Some(tray) = &mut tray {
-            for action in tray.take_actions() {
-                match action {
-                    TrayAction::Exit => return Ok(()),
-                    TrayAction::ToggleTiling => {
-                        manager.toggle_tiling();
-                        transitioned = true;
-                        last_sync = Instant::now();
-                        input.set_draggable(manager.draggable());
+        let now = Instant::now();
+        if now >= next_poll {
+            next_poll = now + Duration::from_millis(8);
+            let events = input.poll();
+            let mut transitioned = false;
+            if let Some(tray) = &mut tray {
+                for action in tray.take_actions() {
+                    match action {
+                        TrayAction::Exit => return Ok(()),
+                        TrayAction::ToggleTiling => {
+                            manager.toggle_tiling();
+                            transitioned = true;
+                            last_sync = Instant::now();
+                            input.set_draggable(manager.draggable());
+                        }
+                        TrayAction::ToggleAnimations => manager.toggle_animations(),
+                        TrayAction::ToggleDiagnostics => tray.toggle_diagnostics(),
+                        TrayAction::ToggleStartup => tray.toggle_startup(),
                     }
-                    TrayAction::ToggleAnimations => manager.toggle_animations(),
-                    TrayAction::ToggleDiagnostics => tray.toggle_diagnostics(),
-                    TrayAction::ToggleStartup => tray.toggle_startup(),
+                    tray.set_toggles(manager.tiling, manager.animations);
+                    diagnostics_due = true;
                 }
-                tray.set_toggles(manager.tiling, manager.animations);
-                diagnostics_due = true;
             }
-        }
-        if manager.tiling {
-            manager.refresh_windows();
-        }
-        for event in events {
-            match event {
-                Event::Action(Action::Exit) => return Ok(()),
-                Event::Quit => return Ok(()),
-                _ if !manager.tiling || transitioned => {}
-                Event::Action(action) => {
-                    let _ = manager.action(action);
+            if manager.tiling {
+                manager.refresh_windows();
+            }
+            for event in events {
+                match event {
+                    Event::Action(Action::Exit) => return Ok(()),
+                    Event::Quit => return Ok(()),
+                    _ if !manager.tiling || transitioned => {}
+                    Event::Action(action) => {
+                        let _ = manager.action(action);
+                    }
+                    Event::DragStart {
+                        id,
+                        cursor,
+                        modifier,
+                    } => manager.start_drag(id, cursor, modifier),
+                    Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
+                    Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
+                    Event::DragEnd => manager.finish_drag(),
                 }
-                Event::DragStart {
-                    id,
-                    cursor,
-                    modifier,
-                } => manager.start_drag(id, cursor, modifier),
-                Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
-                Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
-                Event::DragEnd => manager.finish_drag(),
+            }
+            for request in ipc.requests.try_iter().take(8) {
+                if Instant::now() < request.deadline {
+                    let result = manager.action(request.action);
+                    ipc.publish(manager.ipc_status());
+                    let _ = request.reply.send(result.map(|()| None));
+                }
+            }
+            if manager.tiling {
+                if manager.drag.is_some() && !input::left_down() {
+                    manager.finish_drag();
+                }
+                if manager.drag.is_none()
+                    && manager.resize.is_none()
+                    && last_sync.elapsed() >= Duration::from_millis(250)
+                {
+                    manager.sync();
+                    last_sync = Instant::now();
+                }
+            }
+            input.set_draggable(manager.draggable());
+            ipc.publish(manager.ipc_status());
+            if let Some(tray) = &tray
+                && tray.diagnostics_visible()
+                && (diagnostics_due || last_diagnostics.elapsed() >= Duration::from_millis(500))
+            {
+                tray.set_diagnostics(&manager.diagnostics());
+                last_diagnostics = Instant::now();
+                diagnostics_due = false;
             }
         }
-        for request in ipc.requests.try_iter().take(8) {
-            if Instant::now() < request.deadline {
-                let result = manager.action(request.action);
-                ipc.publish(manager.ipc_status());
-                let _ = request.reply.send(result.map(|()| None));
-            }
+        let deadline = manager
+            .update_frames(Instant::now())
+            .map_or(next_poll, |frame| frame.min(next_poll));
+        if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(delay);
         }
-        if !manager.tiling {
-            // Keep pumping messages for tray commands and the exit hotkey while paused.
-        } else if manager.resize.is_some() {
-            manager.update_resize();
-        } else if manager.drag.is_some() {
-            manager.update_drag(false);
-            if !input::left_down() {
-                manager.finish_drag();
-            }
-        } else if last_sync.elapsed() >= Duration::from_millis(250) {
-            manager.sync();
-            last_sync = Instant::now();
-        }
-        input.set_draggable(manager.draggable());
-        manager.animate();
-        ipc.publish(manager.ipc_status());
-        if let Some(tray) = &tray
-            && tray.diagnostics_visible()
-            && (diagnostics_due || last_diagnostics.elapsed() >= Duration::from_millis(500))
-        {
-            tray.set_diagnostics(&manager.diagnostics());
-            last_diagnostics = Instant::now();
-            diagnostics_due = false;
-        }
-        std::thread::sleep(Duration::from_millis(8));
     }
 }
 
@@ -1293,7 +1349,7 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let mut monitor = Monitor::new(area, area);
+        let mut monitor = Monitor::new(area, area, None, Instant::now());
         monitor.workspace(1).layout.insert(1, None, area, 8);
         monitor.workspace(2).layout.insert(2, None, area, 8);
         monitor.active = 2;

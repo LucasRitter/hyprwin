@@ -1,4 +1,33 @@
+use std::time::{Duration, Instant};
+
 use crate::layout::Rect;
+
+pub struct FrameClock {
+    period: Duration,
+    pub next: Instant,
+}
+
+impl FrameClock {
+    pub fn new(refresh_hz: Option<u32>, now: Instant) -> Self {
+        let hz = refresh_hz.filter(|&hz| hz > 1).unwrap_or(60);
+        let period = Duration::from_secs_f64(1.0 / f64::from(hz)).max(Duration::from_nanos(1));
+        Self { period, next: now }
+    }
+
+    pub fn set_refresh_rate(&mut self, refresh_hz: Option<u32>, now: Instant) {
+        let updated = Self::new(refresh_hz, now);
+        if self.period != updated.period {
+            *self = updated;
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) {
+        if now >= self.next {
+            let late = now.duration_since(self.next).as_nanos() % self.period.as_nanos();
+            self.next = now + (self.period - Duration::from_nanos(late as u64));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Easing {
@@ -64,6 +93,39 @@ fn lerp(from: i32, to: i32, progress: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_clocks_follow_independent_monitor_rates() {
+        let start = Instant::now();
+        let mut slow = FrameClock::new(Some(60), start);
+        let mut fast = FrameClock::new(Some(144), start);
+        slow.advance(start);
+        fast.advance(start);
+        assert_eq!(slow.next - start, Duration::from_nanos(16_666_667));
+        assert_eq!(fast.next - start, Duration::from_nanos(6_944_444));
+
+        let second_fast_frame = fast.next;
+        fast.advance(second_fast_frame);
+        slow.advance(second_fast_frame);
+        assert_eq!(fast.next - start, Duration::from_nanos(13_888_888));
+        assert_eq!(slow.next - start, Duration::from_nanos(16_666_667));
+    }
+
+    #[test]
+    fn frame_clock_skips_missed_frames_and_updates_rate() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(Some(100), start);
+        clock.advance(start + Duration::from_millis(36));
+        assert_eq!(clock.next - start, Duration::from_millis(40));
+        clock.set_refresh_rate(Some(100), start + Duration::from_millis(37));
+        assert_eq!(clock.next - start, Duration::from_millis(40));
+
+        let changed = start + Duration::from_millis(38);
+        clock.set_refresh_rate(None, changed);
+        assert_eq!(clock.next, changed);
+        clock.advance(changed);
+        assert_eq!(clock.next - changed, Duration::from_nanos(16_666_667));
+    }
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect {

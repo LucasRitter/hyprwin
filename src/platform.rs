@@ -10,8 +10,9 @@ use windows::{
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
-                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromWindow,
+                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
+                GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
+                MonitorFromWindow,
             },
         },
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
@@ -28,7 +29,7 @@ use windows::{
             WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
         },
     },
-    core::{BOOL, PWSTR},
+    core::{BOOL, PCWSTR, PWSTR},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +37,7 @@ pub struct Monitor {
     pub id: usize,
     pub screen: Rect,
     pub work: Rect,
+    pub refresh_hz: Option<u32>,
 }
 pub struct StickyWindow {
     pub id: WindowId,
@@ -103,15 +105,28 @@ pub fn monitors() -> Vec<Monitor> {
         _: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() } {
+            let mut mode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let refresh_hz = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR(info.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut mode,
+                )
+            }
+            .as_bool()
+            .then_some(mode.dmDisplayFrequency)
+            .filter(|&hz| hz > 1);
             unsafe { &mut *(data.0 as *mut Vec<Monitor>) }.push(Monitor {
                 id: monitor.0 as usize,
-                screen: from_rect(info.rcMonitor),
-                work: from_rect(info.rcWork),
+                screen: from_rect(info.monitorInfo.rcMonitor),
+                work: from_rect(info.monitorInfo.rcWork),
+                refresh_hz,
             });
         }
         BOOL(1)

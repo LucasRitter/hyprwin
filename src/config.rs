@@ -19,6 +19,7 @@ const MOD_CONTROL: u32 = 2;
 const MOD_SHIFT: u32 = 4;
 const MOD_WIN: u32 = 8;
 const MAX_ANIMATION_MS: u64 = 10_000;
+pub const DEFINITIONS: &str = include_str!("../examples/config/hyprwin.d.lua");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Action {
@@ -99,6 +100,7 @@ impl Config {
                 "constants.lua",
                 include_str!("../examples/config/constants.lua"),
             ),
+            ("hyprwin.d.lua", DEFINITIONS),
             ("init.lua", include_str!("../examples/config/init.lua")),
         ] {
             let path = folder.join(name);
@@ -608,7 +610,10 @@ mod tests {
         let default = Config::load_or_create_default(&folder).unwrap();
         assert_eq!(default.inner_gap, Config::default().inner_gap);
         assert_eq!(default.bindings.len(), Config::default().bindings.len());
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
+        assert_eq!(
+            fs::read_to_string(folder.join("hyprwin.d.lua")).unwrap(),
+            DEFINITIONS
+        );
 
         fs::write(folder.join("constants.lua"), "return { gap = 19 }").unwrap();
         fs::remove_file(folder.join("init.lua")).unwrap();

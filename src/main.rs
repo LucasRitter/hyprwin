@@ -49,6 +49,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
     match args.peek().and_then(|arg| arg.to_str()) {
         Some("send") => return ipc::send(args.skip(1)),
+        Some("generate-definitions") => {
+            use std::io::Write;
+
+            args.next();
+            match args.next() {
+                None => std::io::stdout()
+                    .lock()
+                    .write_all(config::DEFINITIONS.as_bytes())?,
+                Some(flag) if flag == "--output" => {
+                    let path = PathBuf::from(args.next().ok_or("--output requires a path")?);
+                    if args.next().is_some() {
+                        return Err("usage: hyprwin generate-definitions [--output PATH]".into());
+                    }
+                    std::fs::File::create_new(&path)
+                        .and_then(|mut file| file.write_all(config::DEFINITIONS.as_bytes()))
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                }
+                _ => return Err("usage: hyprwin generate-definitions [--output PATH]".into()),
+            }
+            return Ok(());
+        }
         Some("pipe-name") => {
             if args.len() != 1 {
                 return Err("pipe-name takes no arguments".into());
@@ -82,7 +103,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "HyprWin\nUsage: hyprwin [--config FILE_OR_DIRECTORY] [--only-pid PID]... [--ipc-http PORT]\n       hyprwin send COMMAND [ARG]\n       hyprwin pipe-name"
+                    "HyprWin\nUsage: hyprwin [--config FILE_OR_DIRECTORY] [--only-pid PID]... [--ipc-http PORT]\n       hyprwin send COMMAND [ARG]\n       hyprwin pipe-name\n       hyprwin generate-definitions [--output PATH]"
                 );
                 return Ok(());
             }
