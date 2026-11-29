@@ -13,6 +13,8 @@ mod manager;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod tray;
 
 fn main() -> std::process::ExitCode {
@@ -92,8 +94,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let config = if let Some(path) = path {
-        config::Config::load(&path)?
+    let path = path.map(std::path::absolute).transpose()?;
+    let config = if let Some(path) = &path {
+        config::Config::load(path)?
     } else if let Some(home) = std::env::home_dir() {
         if let Some(path) = config::Config::entry_in(&home.join(".config").join("hyprwin"))? {
             config::Config::load(&path)?
@@ -105,5 +108,5 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
-    manager::run(config, allowlist, http_port)
+    manager::run(config, allowlist, http_port, path)
 }

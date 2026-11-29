@@ -1074,10 +1074,11 @@ pub fn run(
     config: Config,
     allowlist: Vec<u32>,
     http_port: Option<u16>,
+    config_path: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Input::new(&config.bindings)?;
     let mut manager = Manager::new(config, allowlist);
-    let mut tray = match Tray::new() {
+    let mut tray = match Tray::new(config_path) {
         Ok(tray) => Some(tray),
         Err(error) => {
             eprintln!("Could not initialize system tray: {error}");
@@ -1107,6 +1108,7 @@ pub fn run(
                     }
                     TrayAction::ToggleAnimations => manager.toggle_animations(),
                     TrayAction::ToggleDiagnostics => tray.toggle_diagnostics(),
+                    TrayAction::ToggleStartup => tray.toggle_startup(),
                 }
                 tray.set_toggles(manager.tiling, manager.animations);
                 diagnostics_due = true;

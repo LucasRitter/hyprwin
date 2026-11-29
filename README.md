@@ -26,7 +26,10 @@ Right-click the HyprWin icon in the Windows notification area. If needed, open t
 | Toggle Tiling | Release managed windows and reveal hidden workspaces. Select again to resume tiling. |
 | Toggle Diagnostics | Show or hide live monitor, workspace, and window status. |
 | Toggle Animations | Switch between animated transitions and immediate moves. |
+| Start on Login | Register or remove HyprWin for the current Windows user's next sign-in. |
 | Exit | Quit HyprWin and restore managed windows. |
+
+Start on Login saves the current executable and any explicit `--config` path. It omits `--only-pid` and `--ipc-http` flags. If you move the executable or config, turn the setting off and back on from the new location. Windows Startup Apps settings can also control whether the entry runs.
 
 ## Controls
 

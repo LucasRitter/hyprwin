@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -9,13 +10,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
+use crate::startup;
+
 const CALLBACK: u32 = WM_APP + 1;
 const CLASS: PCWSTR = w!("HyprWinTrayWindow");
+const STARTUP_ITEM: usize = 5;
 
 pub enum TrayAction {
     ToggleTiling,
     ToggleDiagnostics,
     ToggleAnimations,
+    ToggleStartup,
     Exit,
 }
 
@@ -32,6 +37,7 @@ thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
 pub struct Tray {
     window: HWND,
+    config_path: Option<PathBuf>,
 }
 
 fn icon_data(window: HWND) -> Result<NOTIFYICONDATAW> {
@@ -51,7 +57,7 @@ fn icon_data(window: HWND) -> Result<NOTIFYICONDATAW> {
 }
 
 impl Tray {
-    pub fn new() -> Result<Self> {
+    pub fn new(config_path: Option<PathBuf>) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSW {
@@ -90,7 +96,10 @@ impl Tray {
                     return Err(error);
                 }
             };
-            let tray = Self { window };
+            let tray = Self {
+                window,
+                config_path,
+            };
             let edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
                 w!("EDIT"),
@@ -140,6 +149,23 @@ impl Tray {
             } else {
                 let _ = ShowWindow(self.window, SW_SHOW);
                 let _ = SetForegroundWindow(self.window);
+            }
+        }
+    }
+
+    pub fn toggle_startup(&self) {
+        if let Err(error) = startup::toggle(self.config_path.as_deref()) {
+            let text: Vec<u16> = format!("Could not change Start on Login.\n\n{error}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            unsafe {
+                MessageBoxW(
+                    Some(self.window),
+                    PCWSTR(text.as_ptr()),
+                    w!("HyprWin"),
+                    MB_OK | MB_ICONERROR,
+                );
             }
         }
     }
@@ -203,6 +229,7 @@ unsafe extern "system" fn window_proc(
                     2 => Some(TrayAction::ToggleDiagnostics),
                     3 => Some(TrayAction::ToggleAnimations),
                     4 => Some(TrayAction::Exit),
+                    STARTUP_ITEM => Some(TrayAction::ToggleStartup),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -229,11 +256,9 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-unsafe fn show_menu(window: HWND) {
+fn popup_menu(window: HWND) -> Result<HMENU> {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
+        let menu = CreatePopupMenu()?;
         let (tiling, animations) = STATE.with_borrow(|state| (state.tiling, state.animations));
         let checked = |value| if value { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | checked(tiling), 1, w!("Toggle Tiling"));
@@ -249,8 +274,30 @@ unsafe fn show_menu(window: HWND) {
             3,
             w!("Toggle Animations"),
         );
+        let startup = match startup::enabled() {
+            Ok(enabled) => checked(enabled),
+            Err(error) => {
+                eprintln!("Could not read Start on Login: {error}");
+                MF_GRAYED
+            }
+        };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | startup,
+            STARTUP_ITEM,
+            w!("Start on Login"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 4, w!("Exit"));
+        Ok(menu)
+    }
+}
+
+unsafe fn show_menu(window: HWND) {
+    let Ok(menu) = popup_menu(window) else {
+        return;
+    };
+    unsafe {
         let mut point = POINT::default();
         if GetCursorPos(&mut point).is_ok() {
             let _ = SetForegroundWindow(window);
