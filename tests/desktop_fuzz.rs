@@ -581,22 +581,54 @@ fn exercise(
     actions: &mut File,
 ) -> Result<()> {
     manager.ready()?;
+    let moving = fixture.change(Change::Open(displays[0].work))?;
+    expect_rect(manager, moving, displays[0].work)?;
+    for modified in [false, true] {
+        for (index, display) in [(1, displays[1]), (0, displays[0])] {
+            let work = display.work;
+            let center = ((work.left + work.right) / 2, (work.top + work.bottom) / 2);
+            writeln!(
+                actions,
+                "drag to center of display {index}, modifier = {modified}"
+            )?;
+            drag(moving, center, modified, false)?;
+            expect_rect(manager, moving, work)?;
+        }
+    }
+    let neighbor = fixture.change(Change::Open(displays[1].work))?;
+    let target = displays[1];
+    expect_rect(manager, neighbor, target.work)?;
+    drag(neighbor, Edge::Left.pointer(target.bounds), true, false)?;
+    expect_rect(manager, neighbor, Edge::Left.half(target.work))?;
+    writeln!(actions, "drag above the left-snapped neighbor on display 1")?;
+    let above = (
+        target.work.left + (target.work.right - target.work.left) / 4,
+        target.work.top + (target.work.bottom - target.work.top) / 8,
+    );
+    drag(moving, above, false, false)?;
+    expect_rect(manager, moving, Edge::Top.half(target.work))?;
+    expect_rect(manager, neighbor, Edge::Bottom.half(target.work))?;
+    fixture.change(Change::Close(moving))?;
+    fixture.change(Change::Close(neighbor))?;
+
     let anchor = fixture.change(Change::Open(displays[0].work))?;
     writeln!(actions, "open anchor on display 0")?;
     expect_rect(manager, anchor, displays[0].work)?;
-    for (step, edge) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
-        .into_iter()
-        .enumerate()
-    {
-        let display = displays[(step + 1) % 2];
-        let modified = step % 2 != 0;
-        writeln!(
-            actions,
-            "drag anchor to {edge:?} on display {}, modifier = {modified}",
-            (step + 1) % 2
-        )?;
-        drag(anchor, edge.pointer(display.bounds), modified, false)?;
-        expect_rect(manager, anchor, edge.half(display.work))?;
+    for reverse_modifier in [false, true] {
+        for (step, edge) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+            .into_iter()
+            .enumerate()
+        {
+            let index = (step + 1) % 2;
+            let display = displays[index];
+            let modified = (step % 2 != 0) ^ reverse_modifier;
+            writeln!(
+                actions,
+                "drag anchor to {edge:?} on display {index}, modifier = {modified}"
+            )?;
+            drag(anchor, edge.pointer(display.bounds), modified, false)?;
+            expect_rect(manager, anchor, edge.half(display.work))?;
+        }
     }
     let sibling = fixture.change(Change::Open(displays[0].work))?;
     writeln!(actions, "open sibling on display 0 and resize anchor")?;
@@ -765,7 +797,7 @@ fn run() -> Result<()> {
     drop(actions);
     fs::remove_dir_all(&folder)?;
     println!(
-        "Desktop fuzz passed with seed {seed}, {steps} operations and four cross-monitor drops"
+        "Desktop fuzz passed with seed {seed}, {steps} operations, and 13 cross-monitor drops"
     );
     Ok(())
 }

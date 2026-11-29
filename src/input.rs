@@ -32,6 +32,7 @@ pub enum Event {
         edges: [Option<Direction>; 2],
     },
     DragEnd {
+        id: WindowId,
         cursor: (i32, i32),
     },
     Quit,
@@ -40,13 +41,64 @@ pub enum Event {
 #[derive(Default)]
 struct DragInput {
     windows: HashSet<WindowId>,
-    native_down: Option<(WindowId, Event)>,
-    native_gesture: bool,
-    native_release: Option<(i32, i32)>,
-    modifier_drag: bool,
+    native_down: Option<(NativeGesture, Event)>,
+    native_gesture: Option<NativeGesture>,
+    modifier_drag: Option<WindowId>,
     events: Vec<Event>,
     fallback_keys: HashMap<(u32, u32), Action>,
     pressed_keys: HashSet<u32>,
+}
+
+struct NativeGesture {
+    id: WindowId,
+    release: Option<(i32, i32)>,
+}
+
+impl DragInput {
+    fn native_move(&mut self, event: u32, id: WindowId) {
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART
+                if self
+                    .native_down
+                    .as_ref()
+                    .is_some_and(|(gesture, _)| gesture.id == id) =>
+            {
+                let (gesture, start) = self.native_down.take().unwrap();
+                self.native_gesture = Some(gesture);
+                self.events.push(start);
+            }
+            EVENT_SYSTEM_MOVESIZEEND
+                if self
+                    .native_gesture
+                    .as_ref()
+                    .is_some_and(|gesture| gesture.id == id) =>
+            {
+                let gesture = self.native_gesture.take().unwrap();
+                self.events.push(Event::DragEnd {
+                    id,
+                    cursor: gesture.release.unwrap_or_else(cursor),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn release(&mut self, cursor: (i32, i32)) -> bool {
+        if let Some(id) = self.modifier_drag.take() {
+            self.events.push(Event::DragEnd { id, cursor });
+            return true;
+        }
+        // The low-level mouse hook can observe release before the queued move-start event.
+        if let Some(gesture) = self
+            .native_down
+            .as_mut()
+            .map(|(gesture, _)| gesture)
+            .or(self.native_gesture.as_mut())
+        {
+            gesture.release = Some(cursor);
+        }
+        false
+    }
 }
 
 thread_local! {
@@ -134,8 +186,7 @@ impl Input {
             drag.windows.extend(ids);
             if drag.windows.is_empty() {
                 drag.native_down = None;
-                drag.native_gesture = false;
-                drag.native_release = None;
+                drag.native_gesture = None;
             }
         });
     }
@@ -207,7 +258,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                     let position = (point.x, point.y);
                     if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
                         DRAG.with_borrow_mut(|drag| {
-                            drag.modifier_drag = true;
+                            drag.modifier_drag = Some(id);
                             drag.events.push(Event::DragStart {
                                 id,
                                 cursor: position,
@@ -234,24 +285,16 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                     if query.0 != 0
                         && let Some(event) = native_gesture(id, position, hit as u32)
                     {
-                        DRAG.with_borrow_mut(|drag| drag.native_down = Some((id, event)));
+                        DRAG.with_borrow_mut(|drag| {
+                            drag.native_down = Some((NativeGesture { id, release: None }, event));
+                        });
                     }
                 }
             }
             WM_LBUTTONUP => {
                 let point = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
                 let cursor = (point.x, point.y);
-                let suppressed = DRAG.with_borrow_mut(|drag| {
-                    if std::mem::take(&mut drag.modifier_drag) {
-                        drag.events.push(Event::DragEnd { cursor });
-                        true
-                    } else {
-                        if drag.native_gesture {
-                            drag.native_release = Some(cursor);
-                        }
-                        false
-                    }
-                });
+                let suppressed = DRAG.with_borrow_mut(|drag| drag.release(cursor));
                 if suppressed {
                     return LRESULT(1);
                 }
@@ -332,22 +375,7 @@ unsafe extern "system" fn native_move(
     _: u32,
     _: u32,
 ) {
-    DRAG.with_borrow_mut(|drag| match event {
-        EVENT_SYSTEM_MOVESIZESTART => {
-            if let Some((id, event)) = drag.native_down.take()
-                && id == hwnd.0 as WindowId
-            {
-                drag.native_gesture = true;
-                drag.native_release = None;
-                drag.events.push(event);
-            }
-        }
-        EVENT_SYSTEM_MOVESIZEEND if std::mem::take(&mut drag.native_gesture) => {
-            let cursor = drag.native_release.take().unwrap_or_else(cursor);
-            drag.events.push(Event::DragEnd { cursor });
-        }
-        _ => {}
-    });
+    DRAG.with_borrow_mut(|drag| drag.native_move(event, hwnd.0 as WindowId));
 }
 
 fn native_gesture(id: WindowId, cursor: (i32, i32), hit: u32) -> Option<Event> {
@@ -381,7 +409,7 @@ pub fn cursor() -> (i32, i32) {
 
 pub fn left_down() -> bool {
     // Windows does not update the async button state for an intercepted press.
-    DRAG.with_borrow(|drag| drag.modifier_drag) || key_down(VK_LBUTTON.0)
+    DRAG.with_borrow(|drag| drag.modifier_drag.is_some()) || key_down(VK_LBUTTON.0)
 }
 
 fn key_down(key: u16) -> bool {
@@ -454,4 +482,43 @@ fn refresh_frame(hwnd: HWND) {
                 | SWP_ASYNCWINDOWPOS,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_drag_keeps_release_when_move_notifications_arrive_late() {
+        let mut drag = DragInput {
+            native_down: Some((
+                NativeGesture {
+                    id: 1,
+                    release: None,
+                },
+                native_gesture(1, (500, 0), HTCAPTION).unwrap(),
+            )),
+            ..DragInput::default()
+        };
+        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 2);
+        assert!(!drag.release((-500, 40)));
+        drag.native_move(EVENT_SYSTEM_MOVESIZESTART, 1);
+        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 2);
+        assert_eq!(drag.events.len(), 1);
+        drag.native_move(EVENT_SYSTEM_MOVESIZEEND, 1);
+        assert!(matches!(
+            drag.events.as_slice(),
+            [
+                Event::DragStart {
+                    id: 1,
+                    modifier: false,
+                    ..
+                },
+                Event::DragEnd {
+                    id: 1,
+                    cursor: (-500, 40)
+                }
+            ]
+        ));
+    }
 }

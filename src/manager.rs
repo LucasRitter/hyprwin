@@ -8,6 +8,7 @@ use crate::tray::{Tray, TrayAction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsZoomed};
 
 const HIDDEN_GRACE: Duration = Duration::from_millis(500);
 const SNAP_EDGE_PIXELS: i32 = 16;
@@ -187,6 +188,19 @@ struct Drag {
     start_cursor: (i32, i32),
     last_cursor: (i32, i32),
     start_rect: Rect,
+}
+
+impl Drag {
+    fn move_with_cursor(&self, cursor: (i32, i32)) {
+        platform::move_window(
+            self.id,
+            Rect {
+                x: self.start_rect.x + cursor.0 - self.start_cursor.0,
+                y: self.start_rect.y + cursor.1 - self.start_cursor.1,
+                ..self.start_rect
+            },
+        );
+    }
 }
 
 struct Resize {
@@ -820,7 +834,9 @@ impl Manager {
             last_cursor: cursor,
             start_rect,
         });
-        platform::focus(id);
+        if modifier {
+            platform::focus(id);
+        }
         self.motions.remove(&id);
         self.update_drag(input::cursor(), true);
     }
@@ -836,43 +852,40 @@ impl Manager {
         if force || cursor != drag.last_cursor {
             drag.last_cursor = cursor;
             if drag.modifier {
-                platform::move_window(
-                    drag.id,
-                    Rect {
-                        x: drag.start_rect.x + cursor.0 - drag.start_cursor.0,
-                        y: drag.start_rect.y + cursor.1 - drag.start_cursor.1,
-                        ..drag.start_rect
-                    },
-                );
+                drag.move_with_cursor(cursor);
             }
-            let monitor = self.drag_monitor(cursor, drag.source.0);
-            let destination = &self.monitors[&monitor];
-            let workspace = destination.active;
-            drag.target = (monitor, workspace);
-            let layout = &destination.workspaces[&workspace].layout;
-            let area = self.area(monitor);
-            let gap = self.config.inner_gap;
-            drag.candidate = if let Some(edge) = screen_edge(destination.screen, cursor) {
-                Some(layout.edge_drop(drag.id, edge))
-            } else {
-                (drag.tiled
-                    || layout.rects(area, gap).iter().any(|(_, tile)| {
-                        tile.contains(cursor.0, cursor.1)
-                            && !tile
-                                .inset((tile.width.min(tile.height) / 6).min(48))
-                                .contains(cursor.0, cursor.1)
-                    }))
-                .then(|| {
-                    layout
-                        .preview_drop(drag.id, cursor.0, cursor.1, area, gap)
-                        .0
-                })
-            };
+            self.update_drop_target(&mut drag, cursor);
             self.drag = Some(drag);
             self.relayout();
         } else {
             self.drag = Some(drag);
         }
+    }
+
+    fn update_drop_target(&self, drag: &mut Drag, cursor: (i32, i32)) {
+        let monitor = self.drag_monitor(cursor, drag.source.0);
+        let destination = &self.monitors[&monitor];
+        let workspace = destination.active;
+        drag.target = (monitor, workspace);
+        let layout = &destination.workspaces[&workspace].layout;
+        let area = self.area(monitor);
+        let gap = self.config.inner_gap;
+        drag.candidate = if let Some(edge) = screen_edge(destination.screen, cursor) {
+            Some(layout.edge_drop(drag.id, edge))
+        } else {
+            (drag.tiled
+                || layout.rects(area, gap).iter().any(|(_, tile)| {
+                    tile.contains(cursor.0, cursor.1)
+                        && !tile
+                            .inset((tile.width.min(tile.height) / 6).min(48))
+                            .contains(cursor.0, cursor.1)
+                }))
+            .then(|| {
+                layout
+                    .preview_drop(drag.id, cursor.0, cursor.1, area, gap)
+                    .0
+            })
+        };
     }
 
     fn drag_monitor(&self, cursor: (i32, i32), source: usize) -> usize {
@@ -883,13 +896,19 @@ impl Manager {
     }
 
     fn finish_drag(&mut self, cursor: (i32, i32)) {
-        self.update_drag(cursor, true);
-        let Some(drag) = self.drag.take() else {
+        let Some(mut drag) = self.drag.take() else {
             return;
         };
-        if let Some(candidate) = drag.candidate
-            && self.windows.contains_key(&drag.id)
-        {
+        if !self.present(drag.id) {
+            self.relayout();
+            return;
+        }
+        self.update_drop_target(&mut drag, cursor);
+        if let Some(candidate) = drag.candidate {
+            // Windows can maximize a native drag released at the top edge.
+            if !drag.modifier && unsafe { IsZoomed(HWND(drag.id as *mut _)).as_bool() } {
+                platform::restore(drag.id);
+            }
             self.remove_tile(drag.id);
             self.monitors
                 .get_mut(&drag.target.0)
@@ -897,6 +916,8 @@ impl Manager {
                 .workspace(drag.target.1)
                 .layout = candidate;
             self.windows.get_mut(&drag.id).unwrap().floating = false;
+        } else if drag.modifier {
+            drag.move_with_cursor(cursor);
         }
         if let Some(window) = self.windows.get_mut(&drag.id) {
             window.monitor = drag.target.0;
@@ -1207,8 +1228,20 @@ pub fn run(
                         modifier,
                     } => manager.start_drag(id, cursor, modifier),
                     Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
-                    Event::DragEnd { .. } if manager.resize.is_some() => manager.finish_resize(),
-                    Event::DragEnd { cursor } => manager.finish_drag(cursor),
+                    Event::DragEnd { id, .. }
+                        if manager
+                            .resize
+                            .as_ref()
+                            .is_some_and(|resize| resize.id == id) =>
+                    {
+                        manager.finish_resize();
+                    }
+                    Event::DragEnd { id, cursor }
+                        if manager.drag.as_ref().is_some_and(|drag| drag.id == id) =>
+                    {
+                        manager.finish_drag(cursor);
+                    }
+                    Event::DragEnd { .. } => {}
                 }
             }
             for request in ipc.requests.try_iter().take(8) {
@@ -1441,6 +1474,53 @@ mod tests {
         assert_eq!(source.ids(), vec![2]);
         assert_eq!(candidate.ids(), vec![3, 1]);
         assert_eq!(candidate.rects(area, 8)[1].1, placeholder);
+    }
+
+    #[test]
+    fn cross_monitor_drag_uses_destination_center_and_screen_edge() {
+        let now = Instant::now();
+        let mut manager = Manager::new(Config::default(), Vec::new());
+        for (id, x) in [(1, -1920), (2, 0)] {
+            let area = Rect {
+                x,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            };
+            manager
+                .monitors
+                .insert(id, Monitor::new(area, area, None, now));
+        }
+        for (source, target) in [(1, 2), (2, 1)] {
+            let screen = manager.monitors[&target].screen;
+            let area = manager.area(target);
+            let gap = manager.config.inner_gap;
+            for modifier in [false, true] {
+                let mut drag = Drag {
+                    id: 7,
+                    source: (source, 1),
+                    target: (source, 1),
+                    candidate: None,
+                    modifier,
+                    tiled: true,
+                    start_cursor: (0, 0),
+                    last_cursor: (0, 0),
+                    start_rect: Rect::default(),
+                };
+                manager.update_drop_target(&mut drag, (screen.x + screen.width / 2, 540));
+                assert_eq!(drag.target, (target, 1));
+                assert_eq!(
+                    drag.candidate.as_ref().unwrap().rects(area, gap),
+                    vec![(7, area)]
+                );
+
+                manager.update_drop_target(&mut drag, (screen.x, 540));
+                assert_eq!(drag.target, (target, 1));
+                let rect = drag.candidate.unwrap().rects(area, gap)[0].1;
+                assert_eq!(rect.x, area.x);
+                assert!(rect.width < area.width);
+            }
+        }
     }
     #[test]
     fn sticky_bars_shrink_each_edge_from_the_system_work_area() {

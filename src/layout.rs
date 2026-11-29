@@ -141,18 +141,20 @@ impl<T: Copy + Eq> Node<T> {
         }
     }
 
-    fn compact(self) -> Option<Self> {
+    fn compact(self, preserve_reservations: bool) -> Option<Self> {
         match self {
             Self::Empty => None,
             Self::Leaf(_) => Some(self),
-            Self::Split(axis, share, first, second, _) => match (first.compact(), second.compact())
-            {
+            Self::Split(axis, share, first, second, keep_empty) => match (
+                first.compact(preserve_reservations),
+                second.compact(preserve_reservations),
+            ) {
                 (Some(first), Some(second)) => Some(Self::Split(
                     axis,
                     share,
                     Box::new(first),
                     Box::new(second),
-                    false,
+                    keep_empty && preserve_reservations,
                 )),
                 (Some(child), None) | (None, Some(child)) => Some(child),
                 (None, None) => None,
@@ -382,7 +384,10 @@ impl<T: Copy + Eq> Layout<T> {
     pub fn edge_drop(&self, id: T, direction: Direction) -> Self {
         let mut layout = self.clone();
         layout.remove(id);
-        let remainder = layout.root.and_then(Node::compact).unwrap_or(Node::Empty);
+        let remainder = layout
+            .root
+            .and_then(|root| root.compact(false))
+            .unwrap_or(Node::Empty);
         Self {
             root: Some(Node::half_split(direction, id, remainder, true)),
         }
@@ -426,6 +431,7 @@ impl<T: Copy + Eq> Layout<T> {
             } else {
                 Direction::Down
             };
+            candidate.root = candidate.root.and_then(|root| root.compact(true));
             candidate.insert_at(id, *target, direction);
         } else {
             candidate.root = Some(Node::Leaf(id));
@@ -557,6 +563,35 @@ mod tests {
         assert_eq!(rects[0], (2, Rect { width: 495, ..AREA }));
         assert_eq!(rects.len(), 3);
         assert!(rects[1..].iter().all(|(_, rect)| rect.x >= AREA.x + 505));
+    }
+
+    #[test]
+    fn ordinary_drop_above_a_snapped_tile_uses_the_full_width() {
+        let layout = Layout::default().edge_drop(1, Direction::Left);
+        let (candidate, preview) = layout.preview_drop(2, 147, 175, AREA, 10);
+        let top = Rect {
+            height: 295,
+            ..AREA
+        };
+        let bottom = Rect { y: 325, ..top };
+
+        assert_eq!(preview, top);
+        assert_eq!(candidate.rects(AREA, 10), vec![(2, top), (1, bottom)]);
+    }
+
+    #[test]
+    fn ordinary_drop_into_a_vacant_half_keeps_the_existing_split() {
+        let layout = Layout::default().edge_drop(1, Direction::Left);
+        let (candidate, preview) = layout.preview_drop(2, 650, 175, AREA, 10);
+        let left = Rect { width: 495, ..AREA };
+        let right = Rect {
+            x: 405,
+            width: 496,
+            ..AREA
+        };
+
+        assert_eq!(preview, right);
+        assert_eq!(candidate.rects(AREA, 10), vec![(1, left), (2, right)]);
     }
 
     const AREA: Rect = Rect {
