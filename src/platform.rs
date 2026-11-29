@@ -26,7 +26,7 @@ use windows::{
             IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
             SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
             SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_CAPTION,
-            WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
+            WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
         },
     },
     core::{BOOL, PCWSTR, PWSTR},
@@ -352,7 +352,8 @@ pub fn rect(id: WindowId) -> Option<Rect> {
 pub fn is_app_fullscreen(id: WindowId) -> bool {
     unsafe {
         let h = hwnd(id);
-        if GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 && style & WS_POPUP.0 == 0 {
             return false;
         }
         let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
@@ -360,7 +361,17 @@ pub fn is_app_fullscreen(id: WindowId) -> bool {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(monitor, &mut info).as_bool() && rect(id) == Some(from_rect(info.rcMonitor))
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        // Some borderless popups retain caption flags and extend one pixel past the monitor.
+        rect(id).is_some_and(|frame| {
+            frame.x.abs_diff(screen.left) <= 1
+                && frame.y.abs_diff(screen.top) <= 1
+                && (frame.x + frame.width).abs_diff(screen.right) <= 1
+                && (frame.y + frame.height).abs_diff(screen.bottom) <= 1
+        })
     }
 }
 pub fn move_window(id: WindowId, target: Rect) {

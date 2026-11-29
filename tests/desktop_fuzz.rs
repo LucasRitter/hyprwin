@@ -113,6 +113,11 @@ impl Fixture {
                 w: windows::Win32::Foundation::WPARAM,
                 l: LPARAM,
             ) -> windows::Win32::Foundation::LRESULT {
+                if message == WM_NCCALCSIZE
+                    && unsafe { GetWindowLongW(window, GWL_STYLE) as u32 } & WS_POPUP.0 != 0
+                {
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
                 unsafe { DefWindowProcW(window, message, w, l) }
             }
             let description = WNDCLASSW {
@@ -610,13 +615,20 @@ fn exercise(
     let neighbor_tile = second.half(display.work);
     expect_rect(manager, moving, tile)?;
     expect_rect(manager, neighbor, neighbor_tile)?;
-    fixture.change(Change::SetFrame(moving, WS_POPUP, display.bounds))?;
-    // Wait through multiple layout passes before checking the fullscreen bounds.
-    thread::sleep(Duration::from_millis(600));
-    expect_rect(manager, moving, display.bounds)?;
-    expect_rect(manager, neighbor, neighbor_tile)?;
-    fixture.change(Change::SetFrame(moving, WS_OVERLAPPEDWINDOW, display.work))?;
-    expect_rect(manager, moving, tile)?;
+    let mut oversized = display.bounds;
+    oversized.right += 1;
+    for (style, bounds) in [
+        (WS_POPUP, display.bounds),
+        (WS_POPUP | WS_OVERLAPPEDWINDOW, oversized),
+    ] {
+        fixture.change(Change::SetFrame(moving, style, bounds))?;
+        // Wait through multiple layout passes before checking the fullscreen bounds.
+        thread::sleep(Duration::from_millis(600));
+        expect_rect(manager, moving, bounds)?;
+        expect_rect(manager, neighbor, neighbor_tile)?;
+        fixture.change(Change::SetFrame(moving, WS_OVERLAPPEDWINDOW, display.work))?;
+        expect_rect(manager, moving, tile)?;
+    }
     fixture.change(Change::Close(neighbor))?;
     expect_rect(manager, moving, display.work)?;
     writeln!(actions, "app fullscreen and tile restoration passed")?;
