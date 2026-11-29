@@ -308,10 +308,12 @@ pub fn foreground() -> Option<WindowId> {
     let h = unsafe { GetForegroundWindow() };
     (!h.0.is_null()).then_some(h.0 as usize)
 }
-pub fn focus(id: WindowId) {
-    if !unsafe { SetForegroundWindow(hwnd(id)).as_bool() } {
+pub fn focus(id: WindowId) -> bool {
+    let focused = unsafe { SetForegroundWindow(hwnd(id)).as_bool() };
+    if !focused {
         eprintln!("Could not focus window {id:#x}");
     }
+    focused
 }
 pub fn is_window(id: WindowId) -> bool {
     unsafe { IsWindow(Some(hwnd(id))).as_bool() }

@@ -5,6 +5,8 @@ mod config;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod ipc;
+#[cfg(windows)]
 mod layout;
 #[cfg(windows)]
 mod manager;
@@ -41,7 +43,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut path = None;
     let mut allowlist = Vec::new();
-    let mut args = std::env::args_os().skip(1);
+    let mut http_port = None;
+    let mut args = std::env::args_os().skip(1).peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("send") => return ipc::send(args.skip(1)),
+        Some("pipe-name") => {
+            if args.len() != 1 {
+                return Err("pipe-name takes no arguments".into());
+            }
+            println!("{}", ipc::pipe_name()?);
+            return Ok(());
+        }
+        _ => {}
+    }
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--config") if path.is_none() => {
@@ -57,8 +71,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("--only-pid requires a nonzero process ID")?;
                 allowlist.push(pid);
             }
+            Some("--ipc-http") if http_port.is_none() => {
+                http_port = Some(
+                    args.next()
+                        .and_then(|value| value.to_str()?.parse::<u16>().ok())
+                        .ok_or("--ipc-http requires a TCP port (0 selects a free port)")?,
+                );
+            }
             Some("--help" | "-h") => {
-                println!("HyprWin\nUsage: hyprwin [--config PATH] [--only-pid PID]...");
+                println!(
+                    "HyprWin\nUsage: hyprwin [--config PATH] [--only-pid PID]... [--ipc-http PORT]\n       hyprwin send COMMAND [ARG]\n       hyprwin pipe-name"
+                );
                 return Ok(());
             }
             _ => {
@@ -83,5 +106,5 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
-    manager::run(config, allowlist)
+    manager::run(config, allowlist, http_port)
 }

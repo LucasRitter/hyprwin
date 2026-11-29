@@ -44,6 +44,52 @@ Drag a managed window by its title bar or hold `Win` and drag with the left mous
 
 The floating and fullscreen shortcuts follow the CachyOS Hyprland defaults. Configured shortcuts take precedence over overlapping Windows shortcuts while HyprWin is running. Change bindings in Lua to keep a Windows shortcut. [CachyOS keybindings](https://github.com/CachyOS/wiki/blob/next/src/content/docs/configuration/desktop_environments/hyprland.mdx#keybinds)
 
+## Control HyprWin from another application
+
+Start HyprWin, then run these commands from a second PowerShell window.
+
+```powershell
+.\hyprwin.exe send workspace 3
+.\hyprwin.exe send status
+.\hyprwin.exe send subscribe
+```
+
+| Command | Effect |
+| --- | --- |
+| `workspace 1–9` | Switch the current monitor's workspace. |
+| `move-to-workspace 1–9` | Move the focused window to another workspace on its monitor. |
+| `focus left\|right\|up\|down` | Focus the neighboring tile. |
+| `swap left\|right\|up\|down` | Swap the focused tile with its neighbor. |
+| `toggle-float` | Toggle the focused window between tiled and floating. |
+| `toggle-fullscreen` | Toggle borderless fullscreen for the focused window. |
+| `status` | Read each monitor's active workspace, the current monitor, the focused managed window and its floating and fullscreen state, and the tiling and animation settings. |
+| `subscribe` | Receive the current status and subsequent changes. Press Ctrl+C to stop the CLI subscriber. |
+
+The current monitor follows the focused managed window, then the cursor, then the first available monitor. Monitor and window IDs are hexadecimal strings that represent Windows handles. An unavailable current monitor or focused managed window appears as JSON `null`. When no managed window has focus, `focused_floating` and `focused_fullscreen` also appear as `null`.
+
+### Windows named pipe
+
+Run `hyprwin pipe-name` to get the full pipe path. Connect to that pipe from the same Windows user and session. Write one UTF-8 command line per connection, with the prefix `v1 ` and a final LF. The complete line can be up to 128 bytes. For example, send `v1 workspace 3` followed by LF.
+
+Read one JSON line and close the connection after a command. A successful mutation returns `{"ok":true}`. The status reply also includes a `status` object. A failure returns `{"ok":false,"error":"invalid_arguments"}` with a stable error code. The CLI also returns a nonzero exit code on failure.
+
+After `v1 subscribe`, keep reading JSON lines. The first event has type `snapshot`, followed by `changed` events in sequence order. Each carries a `sequence` and the complete `status`. If a subscriber falls behind, the server sends a `resync` event with the latest status. Idle streams send a `heartbeat` about every five seconds. Reconnect to receive a fresh snapshot.
+
+### Loopback HTTP
+
+Start HyprWin with `--ipc-http 8765` to bind to `127.0.0.1:8765`. Use port `0` to let Windows select a free port. Copy the endpoint and per-launch bearer token from the HyprWin console.
+
+```powershell
+$base = "http://127.0.0.1:8765"
+$token = "<token from the HyprWin console>"
+curl.exe -H "Authorization: Bearer $token" --data-binary "v1 workspace 3" "$base/v1/command"
+curl.exe -H "Authorization: Bearer $token" --no-buffer "$base/v1/events"
+```
+
+Send commands as a UTF-8 text body to `POST /v1/command` with a `Content-Length` header. Use `GET /v1/events` to subscribe. It sends the same event JSON in Server-Sent Events `data` frames. HTTP returns 400 for invalid requests, 401 for invalid credentials, 409 for a command that cannot run, and 503 when the service is busy or unavailable.
+
+Common command errors include `tiling_paused`, `resize_in_progress`, `no_monitor`, `no_focused_window`, `no_neighbor`, `focus_failed`, and `fullscreen_failed`. A workspace switch reports success when HyprWin updates its active workspace. Windows may apply visibility and focus changes asynchronously. If a reply times out, query status before retrying a command that toggles state.
+
 ## Lua configuration
 
 Copy [examples/hyprwin.lua](examples/hyprwin.lua) to `~/.config/hyprwin/hyprwin.lua` (`%USERPROFILE%\.config\hyprwin\hyprwin.lua`). To use another file, start HyprWin with `--config PATH`. Restart HyprWin after changes.

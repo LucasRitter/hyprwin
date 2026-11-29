@@ -1,6 +1,7 @@
 use crate::animation;
 use crate::config::{Action, Config, Edge};
 use crate::input::{self, Borderless, Event, Input};
+use crate::ipc;
 use crate::layout::{Direction, Layout, Rect, WindowId};
 use crate::platform;
 use crate::tray::{Tray, TrayAction};
@@ -455,8 +456,8 @@ impl Manager {
         })
     }
 
-    fn current_monitor(&self) -> Option<usize> {
-        self.focused()
+    fn current_monitor(&self, focused: Option<WindowId>) -> Option<usize> {
+        focused
             .map(|id| self.windows[&id].monitor)
             .or_else(|| {
                 let (x, y) = input::cursor();
@@ -599,38 +600,35 @@ impl Manager {
         }
     }
 
-    fn action(&mut self, action: Action) -> bool {
-        if action == Action::Exit {
-            return false;
-        }
+    fn action(&mut self, action: Action) -> Result<(), &'static str> {
         if !self.tiling {
-            return true;
+            return Err("tiling_paused");
+        }
+        if self.resize.is_some() {
+            return Err("resize_in_progress");
         }
         if self.drag.take().is_some() {
             self.relayout();
         }
         self.remember_focus();
-        let Some(monitor) = self.current_monitor() else {
-            return true;
-        };
-        let active = self.monitors[&monitor].active;
         let focused = self.focused();
+        let monitor = self.current_monitor(focused).ok_or("no_monitor")?;
+        let active = self.monitors[&monitor].active;
         match action {
             Action::Focus(direction) | Action::Swap(direction) => {
-                if let Some(id) = focused {
-                    let area = self.area(monitor);
-                    let workspace = self.monitors.get_mut(&monitor).unwrap().workspace(active);
-                    if let Some(next) =
-                        workspace
-                            .layout
-                            .neighbor(id, direction, area, self.config.inner_gap)
-                    {
-                        if matches!(action, Action::Swap(_)) {
-                            workspace.layout.swap(id, next);
-                        } else {
-                            workspace.focused = Some(next);
-                            platform::focus(next);
-                        }
+                let id = focused.ok_or("no_focused_window")?;
+                let area = self.area(monitor);
+                let workspace = self.monitors.get_mut(&monitor).unwrap().workspace(active);
+                let next = workspace
+                    .layout
+                    .neighbor(id, direction, area, self.config.inner_gap)
+                    .ok_or("no_neighbor")?;
+                if matches!(action, Action::Swap(_)) {
+                    workspace.layout.swap(id, next);
+                } else {
+                    workspace.focused = Some(next);
+                    if !platform::focus(next) {
+                        return Err("focus_failed");
                     }
                 }
             }
@@ -642,44 +640,82 @@ impl Manager {
                 self.focus_workspace(monitor);
             }
             Action::MoveToWorkspace(number) if number > 0 => {
-                if let Some(id) = focused {
-                    self.remove_tile(id);
-                    self.windows.get_mut(&id).unwrap().workspace = number;
-                    self.insert_tile(id);
-                    self.relayout();
-                    self.focus_workspace(monitor);
-                }
+                let id = focused.ok_or("no_focused_window")?;
+                self.remove_tile(id);
+                self.windows.get_mut(&id).unwrap().workspace = number;
+                self.insert_tile(id);
+                self.relayout();
+                self.focus_workspace(monitor);
             }
             Action::Float => {
-                if let Some(id) = focused {
-                    self.leave_fullscreen(id);
-                    self.remove_tile(id);
-                    let window = self.windows.get_mut(&id).unwrap();
-                    window.floating = !window.floating;
-                    if !window.floating {
-                        platform::restore(id);
-                    }
-                    self.insert_tile(id);
+                let id = focused.ok_or("no_focused_window")?;
+                self.leave_fullscreen(id);
+                self.remove_tile(id);
+                let window = self.windows.get_mut(&id).unwrap();
+                window.floating = !window.floating;
+                if !window.floating {
+                    platform::restore(id);
                 }
+                self.insert_tile(id);
             }
             Action::Fullscreen => {
-                if let Some(id) = focused {
-                    if self.windows[&id].fullscreen.is_some() {
-                        self.leave_fullscreen(id);
-                    } else if let Some(previous) = platform::rect(id)
-                        && let Some(borderless) = Borderless::enter(id)
-                    {
-                        self.windows.get_mut(&id).unwrap().fullscreen = Some(Fullscreen {
-                            _borderless: borderless,
-                            previous,
-                        });
-                    }
+                let id = focused.ok_or("no_focused_window")?;
+                if self.windows[&id].fullscreen.is_some() {
+                    self.leave_fullscreen(id);
+                } else {
+                    let previous = platform::rect(id).ok_or("fullscreen_failed")?;
+                    let borderless = Borderless::enter(id).ok_or("fullscreen_failed")?;
+                    self.windows.get_mut(&id).unwrap().fullscreen = Some(Fullscreen {
+                        _borderless: borderless,
+                        previous,
+                    });
                 }
             }
             _ => {}
         }
         self.relayout();
-        true
+        Ok(())
+    }
+
+    fn ipc_status(&self) -> String {
+        fn handle(id: Option<usize>) -> String {
+            id.map_or_else(|| "null".into(), |id| format!("\"{id:#x}\""))
+        }
+
+        let focused = self.focused();
+        let window = focused.and_then(|id| self.windows.get(&id));
+        let mut status = format!(
+            concat!(
+                r#"{{"tiling":{},"animations":{},"current_monitor":{},"focused_window":{},"#,
+                r#""focused_floating":{},"focused_fullscreen":{},"monitors":["#
+            ),
+            self.tiling,
+            self.animations,
+            handle(self.current_monitor(focused)),
+            handle(focused),
+            window.map_or("null", |window| if window.floating {
+                "true"
+            } else {
+                "false"
+            }),
+            window.map_or("null", |window| if window.fullscreen.is_some() {
+                "true"
+            } else {
+                "false"
+            }),
+        );
+        for (index, (id, monitor)) in self.monitors.iter().enumerate() {
+            if index > 0 {
+                status.push(',');
+            }
+            let _ = write!(
+                status,
+                r#"{{"id":"{id:#x}","workspace":{}}}"#,
+                monitor.active
+            );
+        }
+        status.push_str("]}");
+        status
     }
 
     fn leave_fullscreen(&mut self, id: WindowId) {
@@ -1034,7 +1070,11 @@ impl Drop for Manager {
     }
 }
 
-pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    config: Config,
+    allowlist: Vec<u32>,
+    http_port: Option<u16>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Input::new(&config.bindings)?;
     let mut manager = Manager::new(config, allowlist);
     let mut tray = match Tray::new() {
@@ -1045,6 +1085,7 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
         }
     };
     manager.sync();
+    let ipc = ipc::Server::start(http_port, manager.ipc_status())?;
     if let Some(tray) = &tray {
         tray.set_toggles(manager.tiling, manager.animations);
     }
@@ -1079,12 +1120,9 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
                 Event::Action(Action::Exit) => return Ok(()),
                 Event::Quit => return Ok(()),
                 _ if !manager.tiling || transitioned => {}
-                Event::Action(action) if manager.resize.is_none() => {
-                    if !manager.action(action) {
-                        return Ok(());
-                    }
+                Event::Action(action) => {
+                    let _ = manager.action(action);
                 }
-                Event::Action(_) => {}
                 Event::DragStart {
                     id,
                     cursor,
@@ -1093,6 +1131,13 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
                 Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
                 Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
                 Event::DragEnd => manager.finish_drag(),
+            }
+        }
+        for request in ipc.requests.try_iter().take(8) {
+            if Instant::now() < request.deadline {
+                let result = manager.action(request.action);
+                ipc.publish(manager.ipc_status());
+                let _ = request.reply.send(result.map(|()| None));
             }
         }
         if !manager.tiling {
@@ -1110,6 +1155,7 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
         }
         input.set_draggable(manager.draggable());
         manager.animate();
+        ipc.publish(manager.ipc_status());
         if let Some(tray) = &tray
             && tray.diagnostics_visible()
             && (diagnostics_due || last_diagnostics.elapsed() >= Duration::from_millis(500))
@@ -1216,6 +1262,25 @@ mod tests {
         manager.toggle_animations();
         assert!(manager.animations);
         assert_eq!(manager.config.animation_duration, duration);
+    }
+
+    #[test]
+    fn commands_report_paused_tiling_and_resize() {
+        let mut manager = Manager::new(Config::default(), Vec::new());
+        manager.tiling = false;
+        assert_eq!(manager.action(Action::Workspace(2)), Err("tiling_paused"));
+
+        manager.tiling = true;
+        manager.resize = Some(Resize {
+            id: 1,
+            edges: [Some(Direction::Right), None],
+            last: Rect::default(),
+        });
+        assert_eq!(
+            manager.action(Action::Workspace(2)),
+            Err("resize_in_progress")
+        );
+        assert!(manager.resize.is_some());
     }
 
     #[test]
