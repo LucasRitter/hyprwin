@@ -45,6 +45,8 @@ Start on Login saves the current executable and any explicit `--config` path. It
 
 Drag a managed window by its title bar or hold `Win` and drag with the left mouse button. The surrounding tiles move to preview the new slot. Release the mouse button to place the window. To retile a floating window, drag it to the edge of an existing tile.
 
+To snap a window to half the usable work area, drop it within 16 pixels of a monitor's left, right, top, or bottom edge. The other tiles move into the opposite half. If that half is empty, the next tiled window fills it. At a corner, the nearest edge wins. Left or right wins a tie.
+
 The floating and fullscreen shortcuts follow the CachyOS Hyprland defaults. Configured shortcuts take precedence over overlapping Windows shortcuts while HyprWin is running. Change bindings in Lua to keep a Windows shortcut. [CachyOS keybindings](https://github.com/CachyOS/wiki/blob/next/src/content/docs/configuration/desktop_environments/hyprland.mdx#keybinds)
 
 ## Control HyprWin from another application
@@ -138,3 +140,17 @@ sticky_rules = {
 Use `top`, `bottom`, `left`, or `right`. Executable and class names match without regard to case. Omit `class` to match every top-level window of that executable. The first matching rule determines the edge. Matching windows stay at their own placement across HyprWin workspaces.
 
 The bar must touch the chosen edge and span the work area along that edge. HyprWin uses its visible bounds in screen pixels, then applies the configured outer gap to the remaining area. Adjacent bars can stack along an edge. Hiding, minimizing, moving away from the edge, or closing a bar releases its reservation. A bar that Windows already accounts for uses the same space once.
+
+## Windows desktop stress test
+
+Close your usual HyprWin instance and leave the mouse free on an unlocked Windows desktop with two monitors. The test starts its own HyprWin instance, opens disposable windows, and uses the pointer to verify edge drops and exercise title-bar drags, modifier drags, and resizing. A seeded sequence then moves, opens, hides, restores, and closes windows while switching workspaces.
+
+```powershell
+cargo test --locked --test desktop_fuzz -- --ignored --nocapture
+```
+
+On failure, the test prints the seed and a temporary folder with the action trace and HyprWin output. It restarts the test instance once and reports whether it responds. Set `HYPRWIN_FUZZ_SEED` and `HYPRWIN_FUZZ_STEPS` to the reported values to replay the sequence.
+
+## License
+
+HyprWin is available under the [MIT License](LICENSE).

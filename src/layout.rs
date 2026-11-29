@@ -94,15 +94,69 @@ impl Axis {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node<T> {
+    Empty,
     Leaf(T),
-    Split(Axis, u32, Box<Node<T>>, Box<Node<T>>),
+    Split(Axis, u32, Box<Node<T>>, Box<Node<T>>, bool),
 }
 
-impl<T: Eq> Node<T> {
+impl<T: Copy + Eq> Node<T> {
     fn contains(&self, id: &T) -> bool {
         match self {
+            Self::Empty => false,
             Self::Leaf(item) => item == id,
-            Self::Split(_, _, first, second) => first.contains(id) || second.contains(id),
+            Self::Split(_, _, first, second, _) => first.contains(id) || second.contains(id),
+        }
+    }
+
+    fn half_split(direction: Direction, id: T, remainder: Self, keep_empty: bool) -> Self {
+        let axis = match direction {
+            Direction::Left | Direction::Right => Axis::Horizontal,
+            Direction::Up | Direction::Down => Axis::Vertical,
+        };
+        let leaf = Self::Leaf(id);
+        let (first, second) = match direction {
+            Direction::Left | Direction::Up => (leaf, remainder),
+            Direction::Right | Direction::Down => (remainder, leaf),
+        };
+        Self::Split(
+            axis,
+            SPLIT_SCALE / 2,
+            Box::new(first),
+            Box::new(second),
+            keep_empty,
+        )
+    }
+
+    fn fill_vacancy(&mut self, id: T, area: Rect, gap: i32, cursor: Option<(i32, i32)>) -> bool {
+        match self {
+            Self::Empty if cursor.is_none_or(|(x, y)| area.contains(x, y)) => {
+                *self = Self::Leaf(id);
+                true
+            }
+            Self::Split(axis, share, first, second, _) => {
+                let (a, b) = axis.split(area, gap, *share);
+                first.fill_vacancy(id, a, gap, cursor) || second.fill_vacancy(id, b, gap, cursor)
+            }
+            _ => false,
+        }
+    }
+
+    fn compact(self) -> Option<Self> {
+        match self {
+            Self::Empty => None,
+            Self::Leaf(_) => Some(self),
+            Self::Split(axis, share, first, second, _) => match (first.compact(), second.compact())
+            {
+                (Some(first), Some(second)) => Some(Self::Split(
+                    axis,
+                    share,
+                    Box::new(first),
+                    Box::new(second),
+                    false,
+                )),
+                (Some(child), None) | (None, Some(child)) => Some(child),
+                (None, None) => None,
+            },
         }
     }
 }
@@ -133,8 +187,9 @@ impl<T: Copy + Eq> Layout<T> {
     pub fn rects(&self, area: Rect, gap: i32) -> Vec<(T, Rect)> {
         fn visit<T: Copy>(node: &Node<T>, area: Rect, gap: i32, out: &mut Vec<(T, Rect)>) {
             match node {
+                Node::Empty => {}
                 Node::Leaf(id) => out.push((*id, area)),
-                Node::Split(axis, share, first, second) => {
+                Node::Split(axis, share, first, second, _) => {
                     let (a, b) = axis.split(area, gap, *share);
                     visit(first, a, gap, out);
                     visit(second, b, gap, out);
@@ -150,6 +205,13 @@ impl<T: Copy + Eq> Layout<T> {
 
     pub fn insert(&mut self, id: T, near: Option<T>, area: Rect, gap: i32) {
         if self.contains(id) {
+            return;
+        }
+        if self
+            .root
+            .as_mut()
+            .is_some_and(|root| root.fill_vacancy(id, area, gap, None))
+        {
             return;
         }
         let target = near
@@ -180,24 +242,11 @@ impl<T: Copy + Eq> Layout<T> {
         fn visit<T: Copy + Eq>(node: &mut Node<T>, id: T, target: T, direction: Direction) -> bool {
             match node {
                 Node::Leaf(item) if *item == target => {
-                    let axis = match direction {
-                        Direction::Left | Direction::Right => Axis::Horizontal,
-                        Direction::Up | Direction::Down => Axis::Vertical,
-                    };
-                    let (first, second) = match direction {
-                        Direction::Left | Direction::Up => (id, target),
-                        Direction::Right | Direction::Down => (target, id),
-                    };
-                    *node = Node::Split(
-                        axis,
-                        SPLIT_SCALE / 2,
-                        Box::new(Node::Leaf(first)),
-                        Box::new(Node::Leaf(second)),
-                    );
+                    *node = Node::half_split(direction, id, Node::Leaf(target), false);
                     true
                 }
-                Node::Leaf(_) => false,
-                Node::Split(_, _, first, second) => {
+                Node::Empty | Node::Leaf(_) => false,
+                Node::Split(_, _, first, second, _) => {
                     visit(first, id, target, direction) || visit(second, id, target, direction)
                 }
             }
@@ -210,6 +259,7 @@ impl<T: Copy + Eq> Layout<T> {
     pub fn remove(&mut self, id: T) -> bool {
         fn remove<T: Copy + Eq>(node: Node<T>, id: T) -> (Option<Node<T>>, bool) {
             match node {
+                Node::Empty => (None, false),
                 Node::Leaf(item) => (
                     if item == id {
                         None
@@ -218,13 +268,31 @@ impl<T: Copy + Eq> Layout<T> {
                     },
                     item == id,
                 ),
-                Node::Split(axis, share, first, second) => {
+                Node::Split(axis, share, first, second, keep_empty) => {
                     let (first, a) = remove(*first, id);
                     let (second, b) = remove(*second, id);
                     let node = match (first, second) {
-                        (Some(first), Some(second)) => {
-                            Some(Node::Split(axis, share, Box::new(first), Box::new(second)))
-                        }
+                        (Some(first), Some(second)) => Some(Node::Split(
+                            axis,
+                            share,
+                            Box::new(first),
+                            Box::new(second),
+                            keep_empty,
+                        )),
+                        (Some(first), None) if keep_empty => Some(Node::Split(
+                            axis,
+                            share,
+                            Box::new(first),
+                            Box::new(Node::Empty),
+                            true,
+                        )),
+                        (None, Some(second)) if keep_empty => Some(Node::Split(
+                            axis,
+                            share,
+                            Box::new(Node::Empty),
+                            Box::new(second),
+                            true,
+                        )),
                         (one, None) | (None, one) => one,
                     };
                     (node, a || b)
@@ -247,8 +315,8 @@ impl<T: Copy + Eq> Layout<T> {
             match node {
                 Node::Leaf(id) if *id == a => *id = b,
                 Node::Leaf(id) if *id == b => *id = a,
-                Node::Leaf(_) => {}
-                Node::Split(_, _, first, second) => {
+                Node::Empty | Node::Leaf(_) => {}
+                Node::Split(_, _, first, second, _) => {
                     visit(first, a, b);
                     visit(second, a, b);
                 }
@@ -311,6 +379,15 @@ impl<T: Copy + Eq> Layout<T> {
         }
     }
 
+    pub fn edge_drop(&self, id: T, direction: Direction) -> Self {
+        let mut layout = self.clone();
+        layout.remove(id);
+        let remainder = layout.root.and_then(Node::compact).unwrap_or(Node::Empty);
+        Self {
+            root: Some(Node::half_split(direction, id, remainder, true)),
+        }
+    }
+
     /// Return the complete candidate tree so the preview and committed drop use identical geometry.
     pub fn preview_drop(&self, id: T, x: i32, y: i32, area: Rect, gap: i32) -> (Self, Rect) {
         let mut candidate = self.clone();
@@ -327,7 +404,13 @@ impl<T: Copy + Eq> Layout<T> {
                     dx * dx + dy * dy
                 })
             });
-        if let Some((target, rect)) = target {
+        if candidate
+            .root
+            .as_mut()
+            .is_some_and(|root| root.fill_vacancy(id, area, gap, Some((x, y))))
+        {
+            // Keep the existing split when the pointer is in its open half.
+        } else if let Some((target, rect)) = target {
             let width = f64::from(rect.width.max(1));
             let height = f64::from(rect.height.max(1));
             let dx = (f64::from(x - rect.x) / width - 0.5) * 2.0;
@@ -366,7 +449,7 @@ fn resize_split<T: Copy + Eq>(
     first_side: bool,
     position: i32,
 ) -> bool {
-    let Node::Split(axis, share, first, second) = node else {
+    let Node::Split(axis, share, first, second, _) = node else {
         return false;
     };
     let (first_area, second_area) = axis.split(area, gap, *share);
@@ -416,6 +499,65 @@ fn resize_split<T: Copy + Eq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_drop_keeps_an_open_half_and_reuses_it() {
+        let area = Rect {
+            x: -400,
+            y: 30,
+            width: 800,
+            height: 600,
+        };
+        for (edge, expected) in [
+            (Direction::Left, Rect { width: 395, ..area }),
+            (
+                Direction::Right,
+                Rect {
+                    x: 5,
+                    width: 395,
+                    ..area
+                },
+            ),
+            (
+                Direction::Up,
+                Rect {
+                    height: 295,
+                    ..area
+                },
+            ),
+            (
+                Direction::Down,
+                Rect {
+                    y: 335,
+                    height: 295,
+                    ..area
+                },
+            ),
+        ] {
+            let mut layout = Layout::default().edge_drop(1, edge);
+            assert_eq!(layout.rects(area, 10), vec![(1, expected)]);
+            layout.insert(2, Some(1), area, 10);
+            assert_eq!(
+                layout.rects(area, 10).iter().find(|(id, _)| *id == 1),
+                Some(&(1, expected))
+            );
+            assert!(layout.remove(2));
+            assert_eq!(layout.rects(area, 10), vec![(1, expected)]);
+        }
+    }
+
+    #[test]
+    fn edge_drop_rehomes_existing_tiles_in_the_opposite_half() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, AREA, 10);
+        layout.insert(2, None, AREA, 10);
+        layout.insert(3, None, AREA, 10);
+        let snapped = layout.edge_drop(2, Direction::Left);
+        let rects = snapped.rects(AREA, 10);
+        assert_eq!(rects[0], (2, Rect { width: 495, ..AREA }));
+        assert_eq!(rects.len(), 3);
+        assert!(rects[1..].iter().all(|(_, rect)| rect.x >= AREA.x + 505));
+    }
 
     const AREA: Rect = Rect {
         x: -100,

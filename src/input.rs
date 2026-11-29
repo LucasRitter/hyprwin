@@ -31,7 +31,9 @@ pub enum Event {
         id: WindowId,
         edges: [Option<Direction>; 2],
     },
-    DragEnd,
+    DragEnd {
+        cursor: (i32, i32),
+    },
     Quit,
 }
 
@@ -40,6 +42,7 @@ struct DragInput {
     windows: HashSet<WindowId>,
     native_down: Option<(WindowId, Event)>,
     native_gesture: bool,
+    native_release: Option<(i32, i32)>,
     modifier_drag: bool,
     events: Vec<Event>,
     fallback_keys: HashMap<(u32, u32), Action>,
@@ -132,6 +135,7 @@ impl Input {
             if drag.windows.is_empty() {
                 drag.native_down = None;
                 drag.native_gesture = false;
+                drag.native_release = None;
             }
         });
     }
@@ -235,11 +239,16 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 }
             }
             WM_LBUTTONUP => {
+                let point = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+                let cursor = (point.x, point.y);
                 let suppressed = DRAG.with_borrow_mut(|drag| {
                     if std::mem::take(&mut drag.modifier_drag) {
-                        drag.events.push(Event::DragEnd);
+                        drag.events.push(Event::DragEnd { cursor });
                         true
                     } else {
+                        if drag.native_gesture {
+                            drag.native_release = Some(cursor);
+                        }
                         false
                     }
                 });
@@ -329,11 +338,13 @@ unsafe extern "system" fn native_move(
                 && id == hwnd.0 as WindowId
             {
                 drag.native_gesture = true;
+                drag.native_release = None;
                 drag.events.push(event);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND if std::mem::take(&mut drag.native_gesture) => {
-            drag.events.push(Event::DragEnd);
+            let cursor = drag.native_release.take().unwrap_or_else(cursor);
+            drag.events.push(Event::DragEnd { cursor });
         }
         _ => {}
     });

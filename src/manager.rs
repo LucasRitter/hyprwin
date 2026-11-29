@@ -10,6 +10,23 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 const HIDDEN_GRACE: Duration = Duration::from_millis(500);
+const SNAP_EDGE_PIXELS: i32 = 16;
+
+fn screen_edge(screen: Rect, (x, y): (i32, i32)) -> Option<Direction> {
+    if !screen.contains(x, y) {
+        return None;
+    }
+    [
+        (x - screen.x, Direction::Left),
+        (screen.width - 1 - (x - screen.x), Direction::Right),
+        (y - screen.y, Direction::Up),
+        (screen.height - 1 - (y - screen.y), Direction::Down),
+    ]
+    .into_iter()
+    .filter(|(distance, _)| *distance < SNAP_EDGE_PIXELS)
+    .min_by_key(|(distance, _)| *distance)
+    .map(|(_, edge)| edge)
+}
 
 fn retire_window(
     state: Option<platform::WindowState>,
@@ -85,24 +102,27 @@ fn occupies_system_reservation(bar: Rect, screen: Rect, work: Rect) -> bool {
         return false;
     }
     [
-        (Edge::Top, screen.y, work.y, bar.y + bar.height),
-        (Edge::Left, screen.x, work.x, bar.x + bar.width),
+        (Edge::Top, screen.y, work.y, bar.y, bar.y + bar.height),
+        (Edge::Left, screen.x, work.x, bar.x, bar.x + bar.width),
         (
             Edge::Bottom,
             -(screen.y + screen.height),
             -(work.y + work.height),
+            -(bar.y + bar.height),
             -bar.y,
         ),
         (
             Edge::Right,
             -(screen.x + screen.width),
             -(work.x + work.width),
+            -(bar.x + bar.width),
             -bar.x,
         ),
     ]
     .into_iter()
-    .any(|(edge, screen_edge, work_edge, inner)| {
+    .any(|(edge, screen_edge, work_edge, outer, inner)| {
         screen_edge < work_edge
+            && outer >= screen_edge.saturating_sub(1)
             && screen_edge < inner
             && inner <= work_edge
             && spans_edge(bar, work, edge)
@@ -426,7 +446,7 @@ impl Manager {
         }
         if changed {
             if self.drag.is_some() {
-                self.update_drag(true);
+                self.update_drag(input::cursor(), true);
             } else {
                 self.relayout();
             }
@@ -606,7 +626,7 @@ impl Manager {
             if self.resize.is_some() {
                 self.update_resize();
             } else {
-                self.update_drag(false);
+                self.update_drag(input::cursor(), false);
             }
         }
         self.animate(now);
@@ -802,10 +822,10 @@ impl Manager {
         });
         platform::focus(id);
         self.motions.remove(&id);
-        self.update_drag(true);
+        self.update_drag(input::cursor(), true);
     }
 
-    fn update_drag(&mut self, force: bool) {
+    fn update_drag(&mut self, cursor: (i32, i32), force: bool) {
         let Some(mut drag) = self.drag.take() else {
             return;
         };
@@ -813,7 +833,6 @@ impl Manager {
             self.relayout();
             return;
         }
-        let cursor = input::cursor();
         if force || cursor != drag.last_cursor {
             drag.last_cursor = cursor;
             if drag.modifier {
@@ -827,23 +846,28 @@ impl Manager {
                 );
             }
             let monitor = self.drag_monitor(cursor, drag.source.0);
-            let workspace = self.monitors[&monitor].active;
+            let destination = &self.monitors[&monitor];
+            let workspace = destination.active;
             drag.target = (monitor, workspace);
-            let layout = &self.monitors[&monitor].workspaces[&workspace].layout;
+            let layout = &destination.workspaces[&workspace].layout;
             let area = self.area(monitor);
             let gap = self.config.inner_gap;
-            drag.candidate = (drag.tiled
-                || layout.rects(area, gap).iter().any(|(_, tile)| {
-                    tile.contains(cursor.0, cursor.1)
-                        && !tile
-                            .inset((tile.width.min(tile.height) / 6).min(48))
-                            .contains(cursor.0, cursor.1)
-                }))
-            .then(|| {
-                layout
-                    .preview_drop(drag.id, cursor.0, cursor.1, area, gap)
-                    .0
-            });
+            drag.candidate = if let Some(edge) = screen_edge(destination.screen, cursor) {
+                Some(layout.edge_drop(drag.id, edge))
+            } else {
+                (drag.tiled
+                    || layout.rects(area, gap).iter().any(|(_, tile)| {
+                        tile.contains(cursor.0, cursor.1)
+                            && !tile
+                                .inset((tile.width.min(tile.height) / 6).min(48))
+                                .contains(cursor.0, cursor.1)
+                    }))
+                .then(|| {
+                    layout
+                        .preview_drop(drag.id, cursor.0, cursor.1, area, gap)
+                        .0
+                })
+            };
             self.drag = Some(drag);
             self.relayout();
         } else {
@@ -858,8 +882,8 @@ impl Manager {
             .map_or(source, |(id, _)| *id)
     }
 
-    fn finish_drag(&mut self) {
-        self.update_drag(true);
+    fn finish_drag(&mut self, cursor: (i32, i32)) {
+        self.update_drag(cursor, true);
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -1183,8 +1207,8 @@ pub fn run(
                         modifier,
                     } => manager.start_drag(id, cursor, modifier),
                     Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
-                    Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
-                    Event::DragEnd => manager.finish_drag(),
+                    Event::DragEnd { .. } if manager.resize.is_some() => manager.finish_resize(),
+                    Event::DragEnd { cursor } => manager.finish_drag(cursor),
                 }
             }
             for request in ipc.requests.try_iter().take(8) {
@@ -1195,8 +1219,8 @@ pub fn run(
                 }
             }
             if manager.tiling {
-                if manager.drag.is_some() && !input::left_down() {
-                    manager.finish_drag();
+                if manager.drag.as_ref().is_some_and(|drag| drag.modifier) && !input::left_down() {
+                    manager.finish_drag(input::cursor());
                 }
                 if manager.drag.is_none()
                     && manager.resize.is_none()
@@ -1229,6 +1253,48 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_pulled_offscreen_is_not_a_shell_reserved_bar() {
+        let screen = Rect {
+            x: 3840,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let work = Rect {
+            height: 2088,
+            ..screen
+        };
+        let dropped = Rect {
+            y: 2115,
+            height: 1044,
+            ..screen
+        };
+        let taskbar = Rect {
+            y: 2088,
+            height: 72,
+            ..screen
+        };
+        assert!(!occupies_system_reservation(dropped, screen, work));
+        assert!(occupies_system_reservation(taskbar, screen, work));
+    }
+
+    #[test]
+    fn snap_zones_pick_the_nearest_edge_and_break_ties_sideways() {
+        let screen = Rect {
+            x: -1000,
+            y: 20,
+            width: 1000,
+            height: 800,
+        };
+        assert_eq!(screen_edge(screen, (-998, 22)), Some(Direction::Left));
+        assert_eq!(screen_edge(screen, (-990, 21)), Some(Direction::Up));
+        assert_eq!(screen_edge(screen, (-1, 818)), Some(Direction::Right));
+        assert_eq!(screen_edge(screen, (-500, 819)), Some(Direction::Down));
+        assert_eq!(screen_edge(screen, (-984, 400)), None);
+        assert_eq!(screen_edge(screen, (0, 20)), None);
+    }
 
     fn window_state(visible: bool, cloaked: bool, minimized: bool) -> platform::WindowState {
         platform::WindowState {
