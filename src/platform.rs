@@ -1,0 +1,279 @@
+use std::{collections::HashMap, mem::size_of, path::Path};
+
+use crate::layout::{Rect, WindowId};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow,
+            },
+        },
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{
+            GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
+            GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow,
+            WINDOWPLACEMENT, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_THICKFRAME,
+        },
+    },
+    core::{BOOL, PWSTR},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Monitor {
+    pub id: usize,
+    pub work: Rect,
+}
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub id: WindowId,
+    pub process_id: u32,
+    pub monitor: usize,
+    pub rect: Rect,
+    pub exe: String,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub visible: bool,
+}
+#[derive(Clone)]
+pub struct Placement(WINDOWPLACEMENT);
+
+fn hwnd(id: WindowId) -> HWND {
+    HWND(id as *mut _)
+}
+fn from_rect(r: RECT) -> Rect {
+    Rect {
+        x: r.left,
+        y: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
+    }
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn callback(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+            unsafe { &mut *(data.0 as *mut Vec<Monitor>) }.push(Monitor {
+                id: monitor.0 as usize,
+                work: from_rect(info.rcWork),
+            });
+        }
+        BOOL(1)
+    }
+    let mut result = Vec::new();
+    if !unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(callback),
+            LPARAM(&mut result as *mut _ as isize),
+        )
+        .as_bool()
+    } {
+        eprintln!("Could not enumerate monitors");
+    }
+    result
+}
+
+// A failed process or token query is excluded: elevation must be known before managing it.
+fn process_info(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = (|| {
+            let mut token = HANDLE::default();
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut size = 0;
+            let queried = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut _),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !queried || elevation.TokenIsElevated != 0 {
+                return None;
+            }
+            let mut name = vec![0u16; 32768];
+            let mut len = name.len() as u32;
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(name.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()?;
+            let path = String::from_utf16_lossy(&name[..len as usize]);
+            Some(Path::new(&path).file_name()?.to_string_lossy().into_owned())
+        })();
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
+pub fn windows() -> Vec<Window> {
+    #[derive(Default)]
+    struct Context {
+        windows: Vec<Window>,
+        processes: HashMap<u32, Option<String>>,
+    }
+    unsafe extern "system" fn callback(h: HWND, data: LPARAM) -> BOOL {
+        let context = unsafe { &mut *(data.0 as *mut Context) };
+        unsafe {
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if style & WS_CAPTION.0 != WS_CAPTION.0
+                || style & WS_THICKFRAME.0 == 0
+                || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_DLGMODALFRAME.0) != 0
+                || GetWindow(h, GW_OWNER).is_ok()
+            {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                h,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return BOOL(1);
+            }
+            let Some(exe) = context
+                .processes
+                .entry(pid)
+                .or_insert_with(|| process_info(pid))
+                .clone()
+            else {
+                return BOOL(1);
+            };
+            let Some(bounds) = rect(h.0 as usize) else {
+                return BOOL(1);
+            };
+            context.windows.push(Window {
+                id: h.0 as usize,
+                process_id: pid,
+                monitor: MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as usize,
+                rect: bounds,
+                exe,
+                minimized: IsIconic(h).as_bool(),
+                maximized: IsZoomed(h).as_bool(),
+                visible: IsWindowVisible(h).as_bool(),
+            });
+        }
+        BOOL(1)
+    }
+    let mut context = Context::default();
+    if let Err(error) =
+        unsafe { EnumWindows(Some(callback), LPARAM(&mut context as *mut _ as isize)) }
+    {
+        eprintln!("Could not enumerate windows: {error}");
+    }
+    context.windows
+}
+
+pub fn foreground() -> Option<WindowId> {
+    let h = unsafe { GetForegroundWindow() };
+    (!h.0.is_null()).then_some(h.0 as usize)
+}
+pub fn focus(id: WindowId) {
+    if !unsafe { SetForegroundWindow(hwnd(id)).as_bool() } {
+        eprintln!("Could not focus window {id:#x}");
+    }
+}
+pub fn is_window(id: WindowId) -> bool {
+    unsafe { IsWindow(Some(hwnd(id))).as_bool() }
+}
+pub fn rect(id: WindowId) -> Option<Rect> {
+    unsafe {
+        let mut raw = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd(id),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut raw as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd(id), &mut raw).ok()?;
+        }
+        Some(from_rect(raw))
+    }
+}
+pub fn move_window(id: WindowId, target: Rect) {
+    unsafe {
+        let mut raw = RECT::default();
+        if GetWindowRect(hwnd(id), &mut raw).is_err() {
+            return;
+        }
+        let outer = from_rect(raw);
+        let frame = rect(id).unwrap_or(outer);
+        let x = target.x + outer.x - frame.x;
+        let y = target.y + outer.y - frame.y;
+        let width = target.width + outer.width - frame.width;
+        let height = target.height + outer.height - frame.height;
+        if let Err(error) = SetWindowPos(
+            hwnd(id),
+            None,
+            x,
+            y,
+            width.max(1),
+            height.max(1),
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        ) {
+            eprintln!("Could not move window {id:#x}: {error}");
+        }
+    }
+}
+pub fn show(id: WindowId, visible: bool) {
+    unsafe {
+        let _ = ShowWindow(hwnd(id), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+pub fn restore(id: WindowId) {
+    unsafe {
+        let _ = ShowWindow(hwnd(id), SW_SHOWNOACTIVATE);
+    }
+}
+pub fn capture(id: WindowId) -> Option<Placement> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetWindowPlacement(hwnd(id), &mut placement).ok()?;
+    }
+    Some(Placement(placement))
+}
+pub fn restore_placement(id: WindowId, placement: &Placement) {
+    if let Err(error) = unsafe { SetWindowPlacement(hwnd(id), &placement.0) } {
+        eprintln!("Could not restore window {id:#x}: {error}");
+    }
+}
