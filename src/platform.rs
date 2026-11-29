@@ -1,6 +1,9 @@
 use std::{collections::HashMap, mem::size_of, path::Path};
 
-use crate::layout::{Rect, WindowId};
+use crate::{
+    config::{Edge, StickyRule},
+    layout::{Rect, WindowId},
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
@@ -17,9 +20,9 @@ use windows::{
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
-            GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+            GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
             SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
             SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_CAPTION,
             WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
@@ -31,7 +34,14 @@ use windows::{
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
     pub id: usize,
+    pub screen: Rect,
     pub work: Rect,
+}
+pub struct StickyWindow {
+    pub id: WindowId,
+    pub monitor: usize,
+    pub edge: Edge,
+    pub bounds: Option<Rect>,
 }
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -100,6 +110,7 @@ pub fn monitors() -> Vec<Monitor> {
         if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
             unsafe { &mut *(data.0 as *mut Vec<Monitor>) }.push(Monitor {
                 id: monitor.0 as usize,
+                screen: from_rect(info.rcMonitor),
                 work: from_rect(info.rcWork),
             });
         }
@@ -121,25 +132,27 @@ pub fn monitors() -> Vec<Monitor> {
 }
 
 // A failed process or token query is excluded: elevation must be known before managing it.
-fn process_info(pid: u32) -> Option<String> {
+fn process_info(pid: u32, require_unelevated: bool) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let result = (|| {
-            let mut token = HANDLE::default();
-            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
-            let mut elevation = TOKEN_ELEVATION::default();
-            let mut size = 0;
-            let queried = GetTokenInformation(
-                token,
-                TokenElevation,
-                Some(&mut elevation as *mut _ as *mut _),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut size,
-            )
-            .is_ok();
-            let _ = CloseHandle(token);
-            if !queried || elevation.TokenIsElevated != 0 {
-                return None;
+            if require_unelevated {
+                let mut token = HANDLE::default();
+                OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+                let mut elevation = TOKEN_ELEVATION::default();
+                let mut size = 0;
+                let queried = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    Some(&mut elevation as *mut _ as *mut _),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut size,
+                )
+                .is_ok();
+                let _ = CloseHandle(token);
+                if !queried || elevation.TokenIsElevated != 0 {
+                    return None;
+                }
             }
             let mut name = vec![0u16; 32768];
             let mut len = name.len() as u32;
@@ -196,7 +209,7 @@ pub fn windows() -> Vec<Window> {
             let Some(exe) = context
                 .processes
                 .entry(pid)
-                .or_insert_with(|| process_info(pid))
+                .or_insert_with(|| process_info(pid, true))
                 .clone()
             else {
                 return BOOL(1);
@@ -218,6 +231,75 @@ pub fn windows() -> Vec<Window> {
         unsafe { EnumWindows(Some(callback), LPARAM(&mut context as *mut _ as isize)) }
     {
         eprintln!("Could not enumerate windows: {error}");
+    }
+    context.windows
+}
+
+pub fn sticky_windows(rules: &[StickyRule]) -> Vec<StickyWindow> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    struct Context<'a> {
+        rules: &'a [StickyRule],
+        windows: Vec<StickyWindow>,
+        processes: HashMap<u32, Option<String>>,
+    }
+    unsafe extern "system" fn callback(h: HWND, data: LPARAM) -> BOOL {
+        let context = unsafe { &mut *(data.0 as *mut Context<'_>) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            return BOOL(1);
+        }
+        let Some(exe) = context
+            .processes
+            .entry(pid)
+            .or_insert_with(|| process_info(pid, false))
+        else {
+            return BOOL(1);
+        };
+        let mut matches = context
+            .rules
+            .iter()
+            .filter(|rule| rule.exe.eq_ignore_ascii_case(exe));
+        let Some(first) = matches.next() else {
+            return BOOL(1);
+        };
+        let rule = if first.class.is_some() {
+            let mut class = [0u16; 256];
+            let length = unsafe { GetClassNameW(h, &mut class) } as usize;
+            let class = String::from_utf16_lossy(&class[..length]);
+            std::iter::once(first).chain(matches).find(|rule| {
+                rule.class
+                    .as_ref()
+                    .is_none_or(|expected| expected.eq_ignore_ascii_case(&class))
+            })
+        } else {
+            Some(first)
+        };
+        if let Some(rule) = rule {
+            let id = h.0 as WindowId;
+            let bounds = window_state(id)
+                .filter(|state| state.visible && !state.minimized && !state.cloaked)
+                .and_then(|_| rect(id));
+            context.windows.push(StickyWindow {
+                id,
+                monitor: unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }.0 as usize,
+                edge: rule.edge,
+                bounds,
+            });
+        }
+        BOOL(1)
+    }
+    let mut context = Context {
+        rules,
+        windows: Vec::new(),
+        processes: HashMap::new(),
+    };
+    if let Err(error) =
+        unsafe { EnumWindows(Some(callback), LPARAM(&mut context as *mut _ as isize)) }
+    {
+        eprintln!("Could not enumerate sticky windows: {error}");
     }
     context.windows
 }

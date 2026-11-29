@@ -1,5 +1,5 @@
 use crate::animation;
-use crate::config::{Action, Config};
+use crate::config::{Action, Config, Edge};
 use crate::input::{self, Borderless, Event, Input};
 use crate::layout::{Direction, Layout, Rect, WindowId};
 use crate::platform;
@@ -32,15 +32,93 @@ struct Workspace {
     focused: Option<WindowId>,
 }
 
+fn spans_edge(bar: Rect, work: Rect, edge: Edge) -> bool {
+    match edge {
+        Edge::Top | Edge::Bottom => {
+            bar.x <= work.x + 1 && bar.x + bar.width >= work.x + work.width - 1
+        }
+        Edge::Left | Edge::Right => {
+            bar.y <= work.y + 1 && bar.y + bar.height >= work.y + work.height - 1
+        }
+    }
+}
+
+fn reserved_work(system_work: Rect, bars: &[(Edge, Rect)]) -> Rect {
+    let mut work = system_work;
+    loop {
+        let before = work;
+        for &(edge, bar) in bars {
+            if bar.width <= 0 || bar.height <= 0 || !spans_edge(bar, system_work, edge) {
+                continue;
+            }
+            let bar_right = bar.x + bar.width;
+            let bar_bottom = bar.y + bar.height;
+            let right = work.x + work.width;
+            let bottom = work.y + work.height;
+            match edge {
+                Edge::Top if bar.y <= work.y + 1 && bar_bottom > work.y && bar_bottom < bottom => {
+                    work.y = bar_bottom;
+                    work.height = bottom - bar_bottom;
+                }
+                Edge::Bottom if bar_bottom >= bottom - 1 && bar.y < bottom && bar.y > work.y => {
+                    work.height = bar.y - work.y;
+                }
+                Edge::Left if bar.x <= work.x + 1 && bar_right > work.x && bar_right < right => {
+                    work.x = bar_right;
+                    work.width = right - bar_right;
+                }
+                Edge::Right if bar_right >= right - 1 && bar.x < right && bar.x > work.x => {
+                    work.width = bar.x - work.x;
+                }
+                _ => {}
+            }
+        }
+        if work == before {
+            return work;
+        }
+    }
+}
+
+fn occupies_system_reservation(bar: Rect, screen: Rect, work: Rect) -> bool {
+    if bar.width <= 0 || bar.height <= 0 {
+        return false;
+    }
+    [
+        (Edge::Top, screen.y, work.y, bar.y + bar.height),
+        (Edge::Left, screen.x, work.x, bar.x + bar.width),
+        (
+            Edge::Bottom,
+            -(screen.y + screen.height),
+            -(work.y + work.height),
+            -bar.y,
+        ),
+        (
+            Edge::Right,
+            -(screen.x + screen.width),
+            -(work.x + work.width),
+            -bar.x,
+        ),
+    ]
+    .into_iter()
+    .any(|(edge, screen_edge, work_edge, inner)| {
+        screen_edge < work_edge
+            && screen_edge < inner
+            && inner <= work_edge
+            && spans_edge(bar, work, edge)
+    })
+}
+
 struct Monitor {
+    screen: Rect,
     work: Rect,
     active: u8,
     workspaces: BTreeMap<u8, Workspace>,
 }
 
 impl Monitor {
-    fn new(work: Rect) -> Self {
+    fn new(screen: Rect, work: Rect) -> Self {
         Self {
+            screen,
             work,
             active: 1,
             workspaces: BTreeMap::from([(1, Workspace::default())]),
@@ -157,12 +235,47 @@ impl Manager {
 
     fn sync(&mut self) {
         let available = platform::monitors();
+        let windows = platform::windows();
+        let sticky = platform::sticky_windows(&self.config.sticky_rules);
+        let mut sticky_ids: HashSet<_> = sticky.iter().map(|bar| bar.id).collect();
+        // A shell-reserved strip can contain an AppBar with otherwise tileable styles.
+        for window in &windows {
+            if window.visible
+                && !window.minimized
+                && let Some(monitor) = available
+                    .iter()
+                    .find(|monitor| monitor.id == window.monitor && monitor.work != monitor.screen)
+                && let Some(bounds) = platform::rect(window.id)
+                && occupies_system_reservation(bounds, monitor.screen, monitor.work)
+            {
+                sticky_ids.insert(window.id);
+            }
+        }
+        for id in sticky_ids.iter().copied() {
+            if self.windows.contains_key(&id) {
+                self.remove_tile(id);
+                if let Some(window) = self.windows.remove(&id)
+                    && window.hidden_by_us
+                {
+                    platform::show(id, true);
+                }
+            }
+        }
         let ids: HashSet<_> = available.iter().map(|monitor| monitor.id).collect();
-        for monitor in available {
+        for monitor in &available {
+            let bars: Vec<_> = sticky
+                .iter()
+                .filter(|bar| bar.monitor == monitor.id)
+                .filter_map(|bar| bar.bounds.map(|bounds| (bar.edge, bounds)))
+                .collect();
+            let work = reserved_work(monitor.work, &bars);
             self.monitors
                 .entry(monitor.id)
-                .and_modify(|state| state.work = monitor.work)
-                .or_insert_with(|| Monitor::new(monitor.work));
+                .and_modify(|state| {
+                    state.screen = monitor.screen;
+                    state.work = work;
+                })
+                .or_insert_with(|| Monitor::new(monitor.screen, work));
         }
         self.refresh_windows();
         if let Some(destination) = ids.iter().copied().min() {
@@ -198,7 +311,10 @@ impl Manager {
             }
             self.monitors.retain(|id, _| ids.contains(id));
         }
-        for window in platform::windows() {
+        for window in windows {
+            if sticky_ids.contains(&window.id) {
+                continue;
+            }
             if let Some(managed) = self.windows.get(&window.id) {
                 if window.maximized
                     && !managed.floating
@@ -346,7 +462,7 @@ impl Manager {
                 let (x, y) = input::cursor();
                 self.monitors
                     .iter()
-                    .find(|(_, monitor)| monitor.work.contains(x, y))
+                    .find(|(_, monitor)| monitor.screen.contains(x, y))
                     .map(|(id, _)| *id)
             })
             .or_else(|| self.monitors.keys().next().copied())
@@ -636,7 +752,7 @@ impl Manager {
             let monitor = self
                 .monitors
                 .iter()
-                .find(|(_, monitor)| monitor.work.contains(cursor.0, cursor.1))
+                .find(|(_, monitor)| monitor.screen.contains(cursor.0, cursor.1))
                 .map(|(id, _)| *id)
                 .unwrap_or(drag.source.0);
             let workspace = self.monitors[&monitor].active;
@@ -825,10 +941,15 @@ impl Manager {
         let mut monitors = platform::monitors();
         monitors.sort_by_key(|monitor| monitor.id);
         for live in monitors {
+            let work = self
+                .monitors
+                .get(&live.id)
+                .filter(|_| self.tiling)
+                .map_or(live.work, |monitor| monitor.work);
             let _ = writeln!(
                 text,
                 "\r\nMonitor {:#x}: {}x{} at {},{}\r",
-                live.id, live.work.width, live.work.height, live.work.x, live.work.y,
+                live.id, work.width, work.height, work.x, work.y,
             );
             let Some(monitor) = self.monitors.get(&live.id) else {
                 continue;
@@ -1105,7 +1226,7 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let mut monitor = Monitor::new(area);
+        let mut monitor = Monitor::new(area, area);
         monitor.workspace(1).layout.insert(1, None, area, 8);
         monitor.workspace(2).layout.insert(2, None, area, 8);
         monitor.active = 2;
@@ -1131,5 +1252,58 @@ mod tests {
         assert_eq!(source.ids(), vec![2]);
         assert_eq!(candidate.ids(), vec![3, 1]);
         assert_eq!(candidate.rects(area, 8)[1].1, placeholder);
+    }
+    #[test]
+    fn sticky_bars_shrink_each_edge_from_the_system_work_area() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let screen = rect(-1000, -100, 1000, 800);
+        let work = rect(-1000, -100, 1000, 760);
+        let bars = [
+            (Edge::Top, rect(-1000, -80, 1000, 30)),
+            (Edge::Top, rect(-1000, -100, 1000, 20)),
+            (Edge::Bottom, rect(-1000, 640, 1000, 20)),
+            (Edge::Left, rect(-1000, -100, 30, 800)),
+            (Edge::Right, rect(-40, -100, 40, 800)),
+            (Edge::Bottom, rect(-1000, 660, 1000, 40)),
+        ];
+        assert_eq!(reserved_work(work, &bars), rect(-970, -50, 930, 690));
+        assert!(occupies_system_reservation(bars[5].1, screen, work));
+        assert!(!occupies_system_reservation(bars[2].1, screen, work));
+        assert_eq!(reserved_work(work, &[]), work);
+    }
+
+    #[test]
+    fn invalid_or_detached_bars_do_not_reserve_space() {
+        let work = Rect {
+            width: 1000,
+            height: 800,
+            ..Rect::default()
+        };
+        let bars = [
+            (
+                Edge::Top,
+                Rect {
+                    x: 50,
+                    height: 20,
+                    ..work
+                },
+            ),
+            (
+                Edge::Top,
+                Rect {
+                    y: 10,
+                    height: 20,
+                    ..work
+                },
+            ),
+            (Edge::Top, work),
+            (Edge::Left, Rect { width: 0, ..work }),
+        ];
+        assert_eq!(reserved_work(work, &bars), work);
     }
 }

@@ -57,3 +57,19 @@ return { easing = { 0.22, 1, 0.36, 1 }, animation_duration_ms = 240 }
 ```
 
 For a scoped desktop test, repeat `--only-pid PID` for each disposable app process you want HyprWin to manage.
+
+## Sticky bars
+
+Windows AppBars reserve space through the shell. HyprWin uses the resulting per-monitor work area, including the Windows taskbar. A plugin that registers an AppBar needs no HyprWin configuration. [Windows AppBar API](https://learn.microsoft.com/en-us/windows/win32/shell/application-desktop-toolbars)
+
+For a bar that uses an ordinary window, add a rule to your Lua config.
+
+```lua
+sticky_rules = {
+    { exe = "statusbar.exe", class = "StatusBarWindow", edge = "top" },
+},
+```
+
+Use `top`, `bottom`, `left`, or `right`. Executable and class names match without regard to case. Omit `class` to match every top-level window of that executable. The first matching rule determines the edge. Matching windows stay at their own placement across HyprWin workspaces.
+
+The bar must touch the chosen edge and span the work area along that edge. HyprWin uses its visible bounds in screen pixels, then applies the configured outer gap to the remaining area. Adjacent bars can stack along an edge. Hiding, minimizing, moving away from the edge, or closing a bar releases its reservation. A bar that Windows already accounts for uses the same space once.

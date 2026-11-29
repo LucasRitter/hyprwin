@@ -28,6 +28,21 @@ pub struct Binding {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub struct StickyRule {
+    pub exe: String,
+    pub class: Option<String>,
+    pub edge: Edge,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub inner_gap: i32,
@@ -36,6 +51,7 @@ pub struct Config {
     pub easing: Easing,
     pub bindings: Vec<Binding>,
     pub float_rules: Vec<String>,
+    pub sticky_rules: Vec<StickyRule>,
 }
 
 impl Config {
@@ -97,6 +113,15 @@ impl Config {
                 ));
             }
         };
+        let sticky_rules = match config.get::<Value>("sticky_rules")? {
+            Value::Nil => Vec::new(),
+            Value::Table(table) => parse_sticky_rules(table)?,
+            _ => {
+                return Err(config_error(
+                    "sticky_rules must be an array of tables".to_owned(),
+                ));
+            }
+        };
 
         Ok(Self {
             inner_gap,
@@ -105,6 +130,7 @@ impl Config {
             easing,
             bindings,
             float_rules,
+            sticky_rules,
         })
     }
 
@@ -116,6 +142,7 @@ impl Config {
             easing: Easing::EaseOutCubic,
             bindings: default_bindings(),
             float_rules: Vec::new(),
+            sticky_rules: Vec::new(),
         }
     }
 
@@ -268,6 +295,63 @@ fn parse_float_rules(table: Table) -> Result<Vec<String>, Box<dyn Error>> {
             )));
         }
         rules.push(rule);
+    }
+    Ok(rules)
+}
+
+fn parse_sticky_rules(table: Table) -> Result<Vec<StickyRule>, Box<dyn Error>> {
+    let mut entries = Vec::new();
+    for entry in table.pairs::<Value, Table>() {
+        let (key, rule) = entry.map_err(|error| {
+            config_error(format!("sticky_rules must be an array of tables: {error}"))
+        })?;
+        let Value::Integer(index) = key else {
+            return Err(config_error(
+                "sticky_rules must use integer indices".to_owned(),
+            ));
+        };
+        entries.push((index, rule));
+    }
+    entries.sort_unstable_by_key(|(index, _)| *index);
+    let mut rules = Vec::with_capacity(entries.len());
+    for (offset, (index, rule)) in entries.into_iter().enumerate() {
+        if usize::try_from(index).ok() != Some(offset + 1) {
+            return Err(config_error(
+                "sticky_rules must be an array without holes".to_owned(),
+            ));
+        }
+        let field = |key| {
+            optional_string(&rule, key)
+                .map_err(|error| config_error(format!("sticky_rules[{index}]: {error}")))
+        };
+        let exe = field("exe")?
+            .filter(|exe| !exe.trim().is_empty() && !exe.contains(['/', '\\', ':', '*', '?', '\0']))
+            .ok_or_else(|| {
+                config_error(format!(
+                    "sticky_rules[{index}].exe must be a literal executable name"
+                ))
+            })?;
+        let class = field("class")?;
+        if class
+            .as_ref()
+            .is_some_and(|class| class.trim().is_empty() || class.contains('\0'))
+        {
+            return Err(config_error(format!(
+                "sticky_rules[{index}].class must be a nonempty window class"
+            )));
+        }
+        let edge = match field("edge")?.as_deref() {
+            Some("top") => Edge::Top,
+            Some("bottom") => Edge::Bottom,
+            Some("left") => Edge::Left,
+            Some("right") => Edge::Right,
+            _ => {
+                return Err(config_error(format!(
+                    "sticky_rules[{index}].edge must be 'top', 'bottom', 'left', or 'right'"
+                )));
+            }
+        };
+        rules.push(StickyRule { exe, class, edge });
     }
     Ok(rules)
 }
@@ -469,6 +553,32 @@ mod tests {
                 Config::parse_source(source, "test config").is_err(),
                 "accepted {source}"
             );
+        }
+    }
+    #[test]
+    fn parses_sticky_rules_and_reports_invalid_fields() {
+        let config = Config::parse_source(
+            "return { sticky_rules = { { exe = 'Bar.exe', class = 'BarWindow', edge = 'top' }, { exe = 'Dock.exe', edge = 'right' } } }",
+            "test config",
+        ).unwrap();
+        assert_eq!(config.sticky_rules[0].exe, "Bar.exe");
+        assert_eq!(config.sticky_rules[0].class.as_deref(), Some("BarWindow"));
+        assert_eq!(config.sticky_rules[0].edge, Edge::Top);
+        assert_eq!(config.sticky_rules[1].edge, Edge::Right);
+
+        for invalid in [
+            "{ { exe = 'Bar.exe', edge = 'center' } }",
+            "{ { exe = '*', edge = 'top' } }",
+            "{ { exe = 'Bar.exe', edge = 'top', class = '' } }",
+            "{ [2] = { exe = 'Bar.exe', edge = 'top' } }",
+            "{ ['1'] = { exe = 'Bar.exe', edge = 'top' } }",
+        ] {
+            let error = Config::parse_source(
+                &format!("return {{ sticky_rules = {invalid} }}"),
+                "test config",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("sticky_rules"));
         }
     }
 }

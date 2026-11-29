@@ -7,6 +7,11 @@ local config = {
     easing = "ease_out_cubic", -- linear, ease_in_out_cubic, ease_out_cubic
     -- Replace easing with a custom cubic Bézier curve, such as { 0.22, 1, 0.36, 1 }.
 
+    -- Reserve space for an external bar that does not register as a Windows AppBar.
+    sticky_rules = {
+        -- { exe = "statusbar.exe", class = "StatusBarWindow", edge = "top" },
+    },
+
     -- Define bindings to replace the built-in bindings.
     bindings = {
         { modifiers = { "win", "alt" }, key = "space", action = "float" },
