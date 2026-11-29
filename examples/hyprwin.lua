@@ -5,6 +5,7 @@ local config = {
     outer_gap = 8,
     animation_duration_ms = 180,
     easing = "ease_out_cubic", -- linear, ease_in_out_cubic, ease_out_cubic
+    -- Replace easing with a custom cubic Bézier curve, such as { 0.22, 1, 0.36, 1 }.
 
     -- Define bindings to replace the built-in bindings.
     bindings = {

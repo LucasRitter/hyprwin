@@ -64,17 +64,23 @@ impl Config {
                 "animation_duration_ms must be at most {MAX_ANIMATION_MS}"
             )));
         }
-        let easing = match optional_string(&config, "easing")?
-            .as_deref()
-            .unwrap_or("ease_out_cubic")
-        {
-            "linear" => Easing::Linear,
-            "ease_in_out_cubic" => Easing::EaseInOutCubic,
-            "ease_out_cubic" => Easing::EaseOutCubic,
-            value => {
-                return Err(config_error(format!(
-                    "easing must be 'linear', 'ease_in_out_cubic', or 'ease_out_cubic', got '{value}'"
-                )));
+        let easing = match config.get::<Value>("easing")? {
+            Value::Nil => Easing::EaseOutCubic,
+            Value::String(value) => match value.to_str()?.as_ref() {
+                "linear" => Easing::Linear,
+                "ease_in_out_cubic" => Easing::EaseInOutCubic,
+                "ease_out_cubic" => Easing::EaseOutCubic,
+                value => {
+                    return Err(config_error(format!(
+                        "easing must be 'linear', 'ease_in_out_cubic', 'ease_out_cubic', or a four-number Bézier array, got '{value}'"
+                    )));
+                }
+            },
+            Value::Table(table) => parse_bezier_easing(table)?,
+            _ => {
+                return Err(config_error(
+                    "easing must be a string or a four-number Bézier array".to_owned(),
+                ));
             }
         };
         let bindings = match config.get::<Value>("bindings")? {
@@ -266,6 +272,46 @@ fn parse_float_rules(table: Table) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(rules)
 }
 
+fn parse_bezier_easing(table: Table) -> Result<Easing, Box<dyn Error>> {
+    let mut controls = [None; 4];
+    for pair in table.clone().pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|_| {
+            config_error("easing Bézier array must contain exactly four numeric values".to_owned())
+        })?;
+        let Value::Integer(index) = key else {
+            return Err(config_error(
+                "easing Bézier array must contain only indices 1 through 4".to_owned(),
+            ));
+        };
+        if !(1..=4).contains(&index) {
+            return Err(config_error(
+                "easing Bézier array must contain only indices 1 through 4".to_owned(),
+            ));
+        }
+        let value = match value {
+            Value::Integer(number) => number as f64,
+            Value::Number(number) => number,
+            _ => {
+                return Err(config_error(
+                    "easing Bézier controls must be finite numbers from 0 to 1".to_owned(),
+                ));
+            }
+        };
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(config_error(
+                "easing Bézier controls must be finite numbers from 0 to 1".to_owned(),
+            ));
+        }
+        controls[(index - 1) as usize] = Some(value);
+    }
+    let [Some(x1), Some(y1), Some(x2), Some(y2)] = controls else {
+        return Err(config_error(
+            "easing Bézier array must contain exactly four numeric values with no holes".to_owned(),
+        ));
+    };
+    Ok(Easing::CubicBezier { x1, y1, x2, y2 })
+}
+
 fn parse_key(key: &str) -> Option<u32> {
     let key = key.to_ascii_uppercase();
     match key.as_str() {
@@ -380,5 +426,49 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(collision.contains("duplicate hotkey"));
+    }
+
+    #[test]
+    fn parses_legacy_and_custom_bezier_easing() {
+        for (source, expected) in [
+            ("return { easing = 'linear' }", Easing::Linear),
+            (
+                "return { easing = 'ease_in_out_cubic' }",
+                Easing::EaseInOutCubic,
+            ),
+            (
+                "return { easing = { 0.2, 0.3, 0.8, 0.9 } }",
+                Easing::CubicBezier {
+                    x1: 0.2,
+                    y1: 0.3,
+                    x2: 0.8,
+                    y2: 0.9,
+                },
+            ),
+        ] {
+            assert_eq!(
+                Config::parse_source(source, "test config").unwrap().easing,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_bezier_easing() {
+        for source in [
+            "return { easing = { 0.1, 0.2, 0.3 } }",
+            "return { easing = { 0.1, 0.2, 0.3, 0.4, 0.5 } }",
+            "return { easing = { [1] = 0.1, [3] = 0.3, [4] = 0.4 } }",
+            "return { easing = { 0.1, 0.2, 0.3, 0.4, extra = 1 } }",
+            "return { easing = { 0.1, 0.2, '0.3', 0.4 } }",
+            "return { easing = { -0.1, 0.2, 0.3, 0.4 } }",
+            "return { easing = { 0.1, 0.2, 1.1, 0.4 } }",
+            "return { easing = { 0 / 0, 0.2, 0.3, 0.4 } }",
+        ] {
+            assert!(
+                Config::parse_source(source, "test config").is_err(),
+                "accepted {source}"
+            );
+        }
     }
 }
