@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::BOOL;
 
 use crate::config::{Action, Binding};
-use crate::layout::WindowId;
+use crate::layout::{Direction, WindowId};
 
 pub enum Event {
     Action(Action),
@@ -27,6 +27,10 @@ pub enum Event {
         cursor: (i32, i32),
         modifier: bool,
     },
+    ResizeStart {
+        id: WindowId,
+        edges: [Option<Direction>; 2],
+    },
     DragEnd,
     Quit,
 }
@@ -34,8 +38,8 @@ pub enum Event {
 #[derive(Default)]
 struct DragInput {
     windows: HashSet<WindowId>,
-    caption_down: Option<(WindowId, (i32, i32))>,
-    native_drag: bool,
+    native_down: Option<(WindowId, Event)>,
+    native_gesture: bool,
     modifier_drag: bool,
     events: Vec<Event>,
     fallback_keys: HashMap<(u32, u32), Action>,
@@ -190,7 +194,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 let point = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
                 let hwnd = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
                 let id = hwnd.0 as WindowId;
-                DRAG.with_borrow_mut(|drag| drag.caption_down = None);
+                DRAG.with_borrow_mut(|drag| drag.native_down = None);
                 if DRAG.with_borrow(|drag| drag.windows.contains(&id)) {
                     let position = (point.x, point.y);
                     if key_down(VK_LWIN.0) || key_down(VK_RWIN.0) {
@@ -207,7 +211,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                     }
                     let packed = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
                     let mut hit = 0;
-                    // Ignore resize and caption buttons. Bound the wait for unresponsive apps.
+                    // Bound the wait for unresponsive apps.
                     let query = unsafe {
                         SendMessageTimeoutW(
                             hwnd,
@@ -219,8 +223,10 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                             Some(&mut hit),
                         )
                     };
-                    if query.0 != 0 && hit == HTCAPTION as usize {
-                        DRAG.with_borrow_mut(|drag| drag.caption_down = Some((id, position)));
+                    if query.0 != 0
+                        && let Some(event) = native_gesture(id, position, hit as u32)
+                    {
+                        DRAG.with_borrow_mut(|drag| drag.native_down = Some((id, event)));
                     }
                 }
             }
@@ -315,22 +321,41 @@ unsafe extern "system" fn native_move(
 ) {
     DRAG.with_borrow_mut(|drag| match event {
         EVENT_SYSTEM_MOVESIZESTART => {
-            if let Some((id, cursor)) = drag.caption_down.take()
+            if let Some((id, event)) = drag.native_down.take()
                 && id == hwnd.0 as WindowId
             {
-                drag.native_drag = true;
-                drag.events.push(Event::DragStart {
-                    id,
-                    cursor,
-                    modifier: false,
-                });
+                drag.native_gesture = true;
+                drag.events.push(event);
             }
         }
-        EVENT_SYSTEM_MOVESIZEEND if std::mem::take(&mut drag.native_drag) => {
+        EVENT_SYSTEM_MOVESIZEEND if std::mem::take(&mut drag.native_gesture) => {
             drag.events.push(Event::DragEnd);
         }
         _ => {}
     });
+}
+
+fn native_gesture(id: WindowId, cursor: (i32, i32), hit: u32) -> Option<Event> {
+    use Direction::{Down, Left, Right, Up};
+    let edges = match hit {
+        HTCAPTION => {
+            return Some(Event::DragStart {
+                id,
+                cursor,
+                modifier: false,
+            });
+        }
+        HTLEFT => [Some(Left), None],
+        HTRIGHT => [Some(Right), None],
+        HTTOP => [None, Some(Up)],
+        HTBOTTOM => [None, Some(Down)],
+        HTTOPLEFT => [Some(Left), Some(Up)],
+        HTTOPRIGHT => [Some(Right), Some(Up)],
+        HTBOTTOMLEFT => [Some(Left), Some(Down)],
+        HTBOTTOMRIGHT => [Some(Right), Some(Down)],
+        _ => return None,
+    };
+    Some(Event::ResizeStart { id, edges })
 }
 
 pub fn cursor() -> (i32, i32) {

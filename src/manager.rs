@@ -1,7 +1,7 @@
 use crate::animation;
 use crate::config::{Action, Config};
 use crate::input::{self, Borderless, Event, Input};
-use crate::layout::{Layout, Rect, WindowId};
+use crate::layout::{Direction, Layout, Rect, WindowId};
 use crate::platform;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -65,6 +65,12 @@ struct Drag {
     start_rect: Rect,
 }
 
+struct Resize {
+    id: WindowId,
+    edges: [Option<Direction>; 2],
+    last: Rect,
+}
+
 struct Manager {
     config: Config,
     allowlist: Vec<u32>,
@@ -72,6 +78,7 @@ struct Manager {
     windows: HashMap<WindowId, Managed>,
     motions: HashMap<WindowId, Motion>,
     drag: Option<Drag>,
+    resize: Option<Resize>,
 }
 
 impl Manager {
@@ -83,6 +90,7 @@ impl Manager {
             windows: HashMap::new(),
             motions: HashMap::new(),
             drag: None,
+            resize: None,
         }
     }
 
@@ -590,6 +598,63 @@ impl Manager {
             .map(|(id, _)| *id)
             .collect()
     }
+
+    fn start_resize(&mut self, id: WindowId, edges: [Option<Direction>; 2]) {
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        if window.floating || window.minimized || window.fullscreen.is_some() {
+            return;
+        }
+        if let Some(last) = platform::rect(id) {
+            self.motions.remove(&id);
+            self.resize = Some(Resize { id, edges, last });
+        }
+    }
+
+    fn update_resize(&mut self) {
+        let Some(resize) = &mut self.resize else {
+            return;
+        };
+        let Some(rect) = platform::rect(resize.id) else {
+            self.resize = None;
+            return;
+        };
+        if rect == resize.last {
+            return;
+        }
+        resize.last = rect;
+
+        let id = resize.id;
+        let window = &self.windows[&id];
+        let monitor = self.monitors.get_mut(&window.monitor).unwrap();
+        let area = monitor.work.inset(self.config.outer_gap);
+        let gap = self.config.inner_gap;
+        let layout = &mut monitor.workspace(window.workspace).layout;
+        for edge in resize.edges.into_iter().flatten() {
+            let position = match edge {
+                Direction::Left => rect.x,
+                Direction::Right => rect.x + rect.width,
+                Direction::Up => rect.y,
+                Direction::Down => rect.y + rect.height,
+            };
+            layout.resize_edge(id, area, gap, edge, position);
+        }
+        for (neighbor, target) in layout.rects(area, gap) {
+            if neighbor != id && self.windows[&neighbor].fullscreen.is_none() {
+                self.motions.remove(&neighbor);
+                if platform::rect(neighbor).is_some_and(|current| current != target) {
+                    platform::move_window(neighbor, target);
+                }
+            }
+        }
+    }
+
+    fn finish_resize(&mut self) {
+        self.update_resize();
+        self.resize = None;
+        self.relayout();
+    }
 }
 
 impl Drop for Manager {
@@ -611,21 +676,27 @@ pub fn run(config: Config, allowlist: Vec<u32>) -> Result<(), Box<dyn std::error
     loop {
         for event in input.poll() {
             match event {
-                Event::Action(action) => {
+                Event::Action(Action::Exit) => return Ok(()),
+                Event::Action(action) if manager.resize.is_none() => {
                     if !manager.action(action) {
                         return Ok(());
                     }
                 }
+                Event::Action(_) => {}
                 Event::DragStart {
                     id,
                     cursor,
                     modifier,
                 } => manager.start_drag(id, cursor, modifier),
+                Event::ResizeStart { id, edges } => manager.start_resize(id, edges),
+                Event::DragEnd if manager.resize.is_some() => manager.finish_resize(),
                 Event::DragEnd => manager.finish_drag(),
                 Event::Quit => return Ok(()),
             }
         }
-        if manager.drag.is_some() {
+        if manager.resize.is_some() {
+            manager.update_resize();
+        } else if manager.drag.is_some() {
             manager.update_drag(false);
             if !input::left_down() {
                 manager.finish_drag();
