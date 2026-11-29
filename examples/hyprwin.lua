@@ -1,0 +1,28 @@
+-- HyprWin uses Lua 5.4. This file returns one configuration table.
+return {
+    layout = "bsp",
+    inner_gap = 8,
+    outer_gap = 8,
+    animation_duration_ms = 180,
+    easing = "ease_out_cubic", -- linear, ease_in_out_cubic, ease_out_cubic
+
+    -- Define bindings to replace the built-in bindings.
+    bindings = {
+        { modifiers = { "win", "alt" }, key = "space", action = "float" },
+        { modifiers = { "win" }, key = "f", action = "fullscreen" },
+        { modifiers = { "win", "ctrl" }, key = "q", action = "exit" },
+        { modifiers = { "win", "alt" }, key = "left", action = "focus", direction = "left" },
+        { modifiers = { "win", "alt" }, key = "right", action = "focus", direction = "right" },
+        { modifiers = { "win", "alt" }, key = "up", action = "focus", direction = "up" },
+        { modifiers = { "win", "alt" }, key = "down", action = "focus", direction = "down" },
+        { modifiers = { "win", "alt", "shift" }, key = "left", action = "swap", direction = "left" },
+        { modifiers = { "win", "alt", "shift" }, key = "right", action = "swap", direction = "right" },
+        { modifiers = { "win", "alt", "shift" }, key = "up", action = "swap", direction = "up" },
+        { modifiers = { "win", "alt", "shift" }, key = "down", action = "swap", direction = "down" },
+        { modifiers = { "win", "ctrl" }, key = "1", action = "workspace", workspace = 1 },
+        { modifiers = { "win", "ctrl", "shift" }, key = "1", action = "move_to_workspace", workspace = 1 },
+    },
+
+    -- Exact executable names; matching ignores case. Wildcards are not supported.
+    float_rules = { "notepad.exe", "calc.exe" },
+}
