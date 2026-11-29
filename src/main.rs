@@ -80,7 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "HyprWin\nUsage: hyprwin [--config PATH] [--only-pid PID]... [--ipc-http PORT]\n       hyprwin send COMMAND [ARG]\n       hyprwin pipe-name"
+                    "HyprWin\nUsage: hyprwin [--config FILE_OR_DIRECTORY] [--only-pid PID]... [--ipc-http PORT]\n       hyprwin send COMMAND [ARG]\n       hyprwin pipe-name"
                 );
                 return Ok(());
             }
@@ -95,8 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = if let Some(path) = path {
         config::Config::load(&path)?
     } else if let Some(home) = std::env::home_dir() {
-        let path = home.join(".config").join("hyprwin").join("hyprwin.lua");
-        if path.try_exists()? {
+        if let Some(path) = config::Config::entry_in(&home.join(".config").join("hyprwin"))? {
             config::Config::load(&path)?
         } else {
             config::Config::default()

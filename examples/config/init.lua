@@ -1,16 +1,13 @@
--- HyprWin uses Lua 5.4. This file returns one configuration table.
+-- Return the main HyprWin configuration.
+local bsp = require("bsp")
+
 local config = {
     layout = "bsp",
-    inner_gap = 8,
-    outer_gap = 8,
-    animation_duration_ms = 180,
-    easing = "ease_out_cubic", -- linear, ease_in_out_cubic, ease_out_cubic
-    -- Replace easing with a custom cubic Bézier curve, such as { 0.22, 1, 0.36, 1 }.
-
-    -- Reserve space for an external bar that does not register as a Windows AppBar.
-    sticky_rules = {
-        -- { exe = "statusbar.exe", class = "StatusBarWindow", edge = "top" },
-    },
+    inner_gap = bsp.inner_gap,
+    outer_gap = bsp.outer_gap,
+    animation_duration_ms = bsp.animation_duration_ms,
+    easing = bsp.easing,
+    sticky_rules = require("bar"),
 
     -- Define bindings to replace the built-in bindings.
     bindings = {

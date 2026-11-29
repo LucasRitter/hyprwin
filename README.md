@@ -92,7 +92,9 @@ Common command errors include `tiling_paused`, `resize_in_progress`, `no_monitor
 
 ## Lua configuration
 
-Copy [examples/hyprwin.lua](examples/hyprwin.lua) to `~/.config/hyprwin/hyprwin.lua` (`%USERPROFILE%\.config\hyprwin\hyprwin.lua`). To use another file, start HyprWin with `--config PATH`. Restart HyprWin after changes.
+Copy the files in [examples/config](examples/config) into `~/.config/hyprwin` (`%USERPROFILE%\.config\hyprwin`). HyprWin loads `init.lua` first and falls back to `hyprwin.lua` when `init.lua` is absent. Use `--config PATH` to select a different config folder or Lua file. Restart HyprWin after changes.
+
+Use Lua 5.4 `require` in the entry file or in a module. HyprWin resolves `require("bar")` to `bar.lua` or `bar/init.lua` in the config folder. Dots separate folders, so `require("layout.bsp")` loads `layout/bsp.lua` or `layout/bsp/init.lua`. Return the values that other files need. The example loads `bar.lua` and `bsp.lua` from `init.lua`, and `bsp.lua` imports `constants.lua`.
 
 Return one Lua table. Omit a setting to use its default. `layout = "bsp"` selects the initial layout. Set `animation_duration_ms = 0` for immediate moves. Use `float_rules` to list executable names that should start floating. If you supply `bindings`, provide the complete set of shortcuts you want.
 

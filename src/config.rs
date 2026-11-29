@@ -1,4 +1,10 @@
-use std::{collections::HashSet, error::Error, fmt, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    error::Error,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use mlua::{Lua, Table, Value};
 
@@ -56,14 +62,40 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let source = std::fs::read_to_string(path)?;
-        Self::parse_source(&source, &path.display().to_string())
+        let path = std::path::absolute(path)?;
+        let entry = if path.is_dir() {
+            Self::entry_in(&path)?.unwrap_or_else(|| path.join("init.lua"))
+        } else {
+            path
+        };
+        let source = fs::read_to_string(&entry)
+            .map_err(|error| config_error(format!("{}: {error}", entry.display())))?;
+        let lua = Lua::new();
+        set_module_searcher(&lua, entry.parent().unwrap_or(&entry).to_path_buf())?;
+        let table = lua
+            .load(&source)
+            .set_name(format!("@{}", entry.display()))
+            .eval()?;
+        Self::parse_table(table)
     }
 
+    pub fn entry_in(folder: &Path) -> io::Result<Option<PathBuf>> {
+        for name in ["init.lua", "hyprwin.lua"] {
+            let entry = folder.join(name);
+            if entry.try_exists()? {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     fn parse_source(source: &str, name: &str) -> Result<Self, Box<dyn Error>> {
         let lua = Lua::new();
-        let config = lua.load(source).set_name(name.to_owned()).eval::<Table>()?;
+        Self::parse_table(lua.load(source).set_name(name).eval()?)
+    }
 
+    fn parse_table(config: Table) -> Result<Self, Box<dyn Error>> {
         let layout = optional_string(&config, "layout")?.unwrap_or_else(|| "bsp".to_owned());
         if layout != "bsp" {
             return Err(config_error(format!(
@@ -151,6 +183,49 @@ impl Config {
             .iter()
             .any(|rule| rule.eq_ignore_ascii_case(exe))
     }
+}
+
+fn set_module_searcher(lua: &Lua, folder: PathBuf) -> mlua::Result<()> {
+    let package: Table = lua.globals().get("package")?;
+    let searchers: Table = package.get("searchers")?;
+    let search = lua.create_function(move |lua, name: String| {
+        let segments = name.split('.');
+        if segments.clone().any(|segment| {
+            segment.is_empty()
+                || !segment
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+        }) {
+            return Err(mlua::Error::runtime(format!(
+                "invalid config module name '{name}'"
+            )));
+        }
+        let module = segments.fold(folder.clone(), |path, segment| path.join(segment));
+        let candidates = [module.with_extension("lua"), module.join("init.lua")];
+        for path in &candidates {
+            match fs::read_to_string(path) {
+                Ok(source) => {
+                    let chunk = lua
+                        .load(source)
+                        .set_name(format!("@{}", path.display()))
+                        .into_function()?;
+                    let filename = lua.create_string(path.to_string_lossy().as_bytes())?;
+                    return Ok((Value::Function(chunk), Value::String(filename)));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(mlua::Error::runtime(format!("{}: {error}", path.display())));
+                }
+            }
+        }
+        let message = format!(
+            "\n\tno config module at '{}' or '{}'",
+            candidates[0].display(),
+            candidates[1].display()
+        );
+        Ok((Value::String(lua.create_string(message)?), Value::Nil))
+    })?;
+    searchers.raw_set(2, search)
 }
 
 fn default_bindings() -> Vec<Binding> {
@@ -462,6 +537,37 @@ fn config_error(message: String) -> Box<dyn Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_folder_modules_and_keeps_legacy_entry_compatible() {
+        let folder =
+            std::env::temp_dir().join(format!("HyprWin config test {}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let init = folder.join("init.lua");
+        let legacy = folder.join("hyprwin.lua");
+        let module = folder.join("constants.lua");
+        fs::write(&legacy, "return { inner_gap = 12 }").unwrap();
+        fs::write(&module, "return { gap = 13 }").unwrap();
+
+        let fallback = Config::load(&folder);
+        fs::write(&init, "return { inner_gap = require('constants').gap }").unwrap();
+        let folder_config = Config::load(&folder);
+        let legacy_config = Config::load(&legacy);
+        fs::remove_file(&module).unwrap();
+        let missing = Config::load(&folder);
+        fs::remove_file(init).unwrap();
+        fs::remove_file(legacy).unwrap();
+        fs::remove_dir(folder).unwrap();
+
+        assert_eq!(fallback.unwrap().inner_gap, 12);
+        assert_eq!(folder_config.unwrap().inner_gap, 13);
+        assert_eq!(legacy_config.unwrap().inner_gap, 12);
+        let message = missing.unwrap_err().to_string();
+        assert!(message.contains("constants.lua"), "{message}");
+        assert!(message.contains("init.lua"), "{message}");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config");
+        assert_eq!(Config::load(&example).unwrap().inner_gap, 8);
+    }
 
     #[test]
     fn parses_custom_values_and_matches_literal_executable_names_without_case() {
