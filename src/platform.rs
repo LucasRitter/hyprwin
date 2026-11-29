@@ -19,10 +19,10 @@ use windows::{
         UI::WindowsAndMessaging::{
             EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
             GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow,
-            WINDOWPLACEMENT, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_THICKFRAME,
+            IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
+            ShowWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_THICKFRAME,
         },
     },
     core::{BOOL, PWSTR},
@@ -38,7 +38,6 @@ pub struct Window {
     pub id: WindowId,
     pub process_id: u32,
     pub monitor: usize,
-    pub rect: Rect,
     pub exe: String,
     pub minimized: bool,
     pub maximized: bool,
@@ -174,14 +173,10 @@ pub fn windows() -> Vec<Window> {
             else {
                 return BOOL(1);
             };
-            let Some(bounds) = rect(h.0 as usize) else {
-                return BOOL(1);
-            };
             context.windows.push(Window {
                 id: h.0 as usize,
                 process_id: pid,
                 monitor: MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as usize,
-                rect: bounds,
                 exe,
                 minimized: IsIconic(h).as_bool(),
                 maximized: IsZoomed(h).as_bool(),
@@ -210,6 +205,9 @@ pub fn focus(id: WindowId) {
 }
 pub fn is_window(id: WindowId) -> bool {
     unsafe { IsWindow(Some(hwnd(id))).as_bool() }
+}
+pub fn is_minimized(id: WindowId) -> bool {
+    unsafe { IsIconic(hwnd(id)).as_bool() }
 }
 pub fn rect(id: WindowId) -> Option<Rect> {
     unsafe {
@@ -254,13 +252,18 @@ pub fn move_window(id: WindowId, target: Rect) {
 }
 pub fn show(id: WindowId, visible: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd(id), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let hwnd = hwnd(id);
+        if IsWindowVisible(hwnd).as_bool() != visible {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
     }
 }
 pub fn restore(id: WindowId) {
-    unsafe {
-        let _ = ShowWindow(hwnd(id), SW_SHOWNOACTIVATE);
-    }
+    let Some(Placement(mut placement)) = capture(id) else {
+        return;
+    };
+    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    restore_placement(id, &Placement(placement));
 }
 pub fn capture(id: WindowId) -> Option<Placement> {
     let mut placement = WINDOWPLACEMENT {
