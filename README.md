@@ -95,7 +95,7 @@ Common command errors include `tiling_paused`, `resize_in_progress`, `no_monitor
 
 ## Lua configuration
 
-Copy the files in [examples/config](examples/config) into `~/.config/hyprwin` (`%USERPROFILE%\.config\hyprwin`). HyprWin loads `init.lua` first and falls back to `hyprwin.lua` when `init.lua` is absent. Use `--config PATH` to select a different config folder or Lua file. Restart HyprWin after changes.
+HyprWin loads `init.lua` from `~/.config/hyprwin` (`%USERPROFILE%\.config\hyprwin`) or falls back to `hyprwin.lua`. If neither file exists, HyprWin creates the missing files from [examples/config](examples/config) and loads the new `init.lua`. Use `--config PATH` to load a different config folder or Lua file and skip default setup. Restart HyprWin after changes.
 
 Use Lua 5.4 `require` in the entry file or in a module. HyprWin resolves `require("bar")` to `bar.lua` or `bar/init.lua` in the config folder. Dots separate folders, so `require("layout.bsp")` loads `layout/bsp.lua` or `layout/bsp/init.lua`. Return the values that other files need. The example loads `bar.lua` and `bsp.lua` from `init.lua`, and `bsp.lua` imports `constants.lua`.
 

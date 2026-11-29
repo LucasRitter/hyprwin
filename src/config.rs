@@ -1,12 +1,16 @@
 use std::{
     collections::HashSet,
     error::Error,
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use mlua::{Lua, Table, Value};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+use windows::Win32::Storage::FileSystem::MoveFileW;
+use windows::core::HSTRING;
 
 use crate::{animation::Easing, layout::Direction};
 
@@ -79,7 +83,32 @@ impl Config {
         Self::parse_table(table)
     }
 
-    pub fn entry_in(folder: &Path) -> io::Result<Option<PathBuf>> {
+    pub fn load_or_create_default(folder: &Path) -> Result<Self, Box<dyn Error>> {
+        if let Some(entry) = Self::entry_in(folder)? {
+            return Self::load(&entry);
+        }
+
+        fs::create_dir_all(folder)
+            .map_err(|error| config_error(format!("{}: {error}", folder.display())))?;
+        let folder = fs::canonicalize(folder)?;
+        // Install the entry file last, after its modules are ready.
+        for (name, source) in [
+            ("bar.lua", include_str!("../examples/config/bar.lua")),
+            ("bsp.lua", include_str!("../examples/config/bsp.lua")),
+            (
+                "constants.lua",
+                include_str!("../examples/config/constants.lua"),
+            ),
+            ("init.lua", include_str!("../examples/config/init.lua")),
+        ] {
+            let path = folder.join(name);
+            install_default_file(&path, source)
+                .map_err(|error| config_error(format!("{}: {error}", path.display())))?;
+        }
+        Self::load(&folder.join("init.lua"))
+    }
+
+    fn entry_in(folder: &Path) -> io::Result<Option<PathBuf>> {
         for name in ["init.lua", "hyprwin.lua"] {
             let entry = folder.join(name);
             if entry.try_exists()? {
@@ -183,6 +212,38 @@ impl Config {
             .iter()
             .any(|rule| rule.eq_ignore_ascii_case(exe))
     }
+}
+
+fn install_default_file(path: &Path, source: &str) -> Result<(), Box<dyn Error>> {
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
+    let mut file = fs::File::create_new(&temporary)?;
+    let written = file.write_all(source.as_bytes());
+    drop(file);
+    let result = written.map_err(Box::<dyn Error>::from).and_then(|()| {
+        // Publish the complete file without replacing a file created during startup.
+        let moved = unsafe {
+            MoveFileW(
+                &HSTRING::from(temporary.as_os_str()),
+                &HSTRING::from(path.as_os_str()),
+            )
+        };
+        match moved {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.code() == ERROR_FILE_EXISTS.to_hresult()
+                    || error.code() == ERROR_ALREADY_EXISTS.to_hresult() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    });
+    let _ = fs::remove_file(temporary);
+    result
 }
 
 fn set_module_searcher(lua: &Lua, folder: PathBuf) -> mlua::Result<()> {
@@ -537,6 +598,30 @@ fn config_error(message: String) -> Box<dyn Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creates_missing_defaults_and_preserves_existing_config() {
+        let folder = std::env::temp_dir().join(format!(
+            "HyprWin default config test {}",
+            std::process::id()
+        ));
+        let default = Config::load_or_create_default(&folder).unwrap();
+        assert_eq!(default.inner_gap, Config::default().inner_gap);
+        assert_eq!(default.bindings.len(), Config::default().bindings.len());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
+
+        fs::write(folder.join("constants.lua"), "return { gap = 19 }").unwrap();
+        fs::remove_file(folder.join("init.lua")).unwrap();
+        let repaired = Config::load_or_create_default(&folder).unwrap();
+        assert_eq!(repaired.inner_gap, 19);
+
+        fs::remove_file(folder.join("init.lua")).unwrap();
+        fs::write(folder.join("hyprwin.lua"), "return { inner_gap = 23 }").unwrap();
+        let legacy = Config::load_or_create_default(&folder).unwrap();
+        assert_eq!(legacy.inner_gap, 23);
+        assert!(!folder.join("init.lua").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn loads_folder_modules_and_keeps_legacy_entry_compatible() {

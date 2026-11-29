@@ -98,11 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = if let Some(path) = &path {
         config::Config::load(path)?
     } else if let Some(home) = std::env::home_dir() {
-        if let Some(path) = config::Config::entry_in(&home.join(".config").join("hyprwin"))? {
-            config::Config::load(&path)?
-        } else {
-            config::Config::default()
-        }
+        config::Config::load_or_create_default(&home.join(".config").join("hyprwin"))?
     } else {
         config::Config::default()
     };
